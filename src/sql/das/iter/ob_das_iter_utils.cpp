@@ -3667,7 +3667,7 @@ int ObDASIterUtils::create_vec_hnsw_lookup_tree(ObTableScanParam &scan_param,
       hnsw_scan_param.vec_index_type_ = vec_aux_ctdef->vec_type_;
       hnsw_scan_param.vec_idx_try_path_ = vec_aux_ctdef->adaptive_try_path_;
       hnsw_scan_param.can_extract_range_ = vec_aux_ctdef->can_extract_range_;
-      hnsw_scan_param.is_primary_index_ = !need_index_back && !scan_param.table_param_->is_multivalue_index() && !scan_param.table_param_->is_spatial_index();
+      hnsw_scan_param.is_primary_index_ = vec_aux_ctdef->can_use_vec_pri_opt() && !need_index_back && !scan_param.table_param_->is_multivalue_index() && !scan_param.table_param_->is_spatial_index();
       hnsw_scan_param.skip_delta_buffer_ = vec_aux_ctdef->skip_delta_buffer_;
       hnsw_scan_param.pre_filter_iter_ = inv_idx_iter;
       batch_count = hnsw_scan_param.max_size_;

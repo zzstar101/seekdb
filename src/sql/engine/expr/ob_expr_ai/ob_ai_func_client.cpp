@@ -358,37 +358,50 @@ int ObAIFuncClient::error_handle(const oceanbase::http::Result &result)
 int ObAIFuncClient::send_post(ObIJsonBase *data, ObIJsonBase *&response)
 {
   int ret = OB_SUCCESS;
-  int64_t acquired_slots = 0;
   ObJsonBuffer json(allocator_);
   if (OB_ISNULL(data) || !http_client_.has_value()) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(data->print(json, false))) {
-  } else if (OB_FAIL(get_ai_http_concurrency_limiter().acquire(
-                 endpoint_url_, max_concurrency_, 1, acquired_slots))) {
-    LOG_WARN("failed to acquire AI HTTP concurrency slot", K(ret));
   }
   if (OB_SUCC(ret)) {
     const ObString body = json.string();
     std::optional<rust::Box<oceanbase::http::HttpReply>> reply;
     std::optional<oceanbase::http::Result> last_result;
     for (int64_t i = 0; OB_SUCC(ret) && i <= max_retry_times_; ++i) {
+      int64_t acquired_slots = 0;
+      if (OB_FAIL(get_ai_http_concurrency_limiter().acquire(
+              endpoint_url_, max_concurrency_, 1, acquired_slots))) {
+        LOG_WARN("failed to acquire AI HTTP concurrency slot", K(ret));
+        break;
+      }
       reply.emplace(oceanbase::http::http_post(
           *http_client_.value(), rust::Slice<const uint8_t>(
               reinterpret_cast<const uint8_t *>(body.ptr()), body.length())));
       last_result = oceanbase::http::http_reply_result(*reply.value());
+      if (acquired_slots > 0) {
+        get_ai_http_concurrency_limiter().release(endpoint_url_, acquired_slots);
+        acquired_slots = 0;
+      }
       if (is_timeout()) {
         ret = OB_TIMEOUT;
       } else if (oceanbase::http::Code::Ok != last_result->code) {
+        if (i < max_retry_times_) {
+          ob_usleep(50 * 1000);
+        }
         continue;
       } else if (is_retryable_status_code(last_result->http_status)) {
         LOG_WARN("retryable http status code", K(last_result->http_status), K(i));
-        const int64_t delay_ms = 1000 * (1 << i) + rand() % 1000;
-        ob_usleep(delay_ms * 1000);
+        if (i < max_retry_times_) {
+          const int64_t delay_ms = 1000 * (1 << i) + rand() % 1000;
+          ob_usleep(delay_ms * 1000);
+        }
       } else {
         break;
       }
     }
     if (OB_FAIL(ret)) {
+    } else if (!last_result.has_value()) {
+      ret = OB_ERR_UNEXPECTED;
     } else if (oceanbase::http::Code::Ok != last_result->code) {
       ret = error_handle(last_result.value());
     } else if (last_result->http_status / 100 != 2) {
@@ -411,9 +424,6 @@ int ObAIFuncClient::send_post(ObIJsonBase *data, ObIJsonBase *&response)
         }
       }
     }
-  }
-  if (acquired_slots > 0) {
-    get_ai_http_concurrency_limiter().release(endpoint_url_, acquired_slots);
   }
   return ret;
 }

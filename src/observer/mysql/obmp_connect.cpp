@@ -295,12 +295,21 @@ int ObMPConnect::process()
     }
 
 
-    LOG_INFO("MySQL LOGIN", "direct_client_ip", client_ip_buf, K_(client_ip),
-             K_(user_name), K(host_name),
-             K(sessid),
-             K(capability),
-             "c/s protocol", get_cs_protocol_type_name(protoType),
-             K(autocommit), K(proc_ret), K(ret), K(conn->client_version_));
+    if (OB_SUCC(proc_ret) && OB_SUCC(ret)) {
+      LOG_TRACE("MySQL LOGIN", "direct_client_ip", client_ip_buf, K_(client_ip),
+                K_(user_name), K(host_name),
+                K(sessid),
+                K(capability),
+                "c/s protocol", get_cs_protocol_type_name(protoType),
+                K(autocommit), K(proc_ret), K(ret), K(conn->client_version_));
+    } else {
+      LOG_INFO("MySQL LOGIN", "direct_client_ip", client_ip_buf, K_(client_ip),
+               K_(user_name), K(host_name),
+               K(sessid),
+               K(capability),
+               "c/s protocol", get_cs_protocol_type_name(protoType),
+               K(autocommit), K(proc_ret), K(ret), K(conn->client_version_));
+    }
   }
   return ret;
 }

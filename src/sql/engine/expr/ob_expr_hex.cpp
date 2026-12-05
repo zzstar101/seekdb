@@ -161,27 +161,27 @@ int ObExprHex::cg_expr(ObExprCGCtx &, const ObRawExpr &, ObExpr &rt_expr) const
 {
   int ret = OB_SUCCESS;
   rt_expr.eval_func_ = &ObExprHex::eval_hex;
+  rt_expr.eval_batch_func_ = &ObExprHex::eval_hex_batch;
   return ret;
 }
 
-int ObExprHex::eval_hex(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
+int ObExprHex::eval_hex_datum(const ObExpr &expr, ObEvalCtx &ctx,
+                              const ObDatum &arg, ObDatum &expr_datum)
 {
   int ret = OB_SUCCESS;
-  ObDatum *arg = NULL;
-  if (OB_FAIL(expr.eval_param_value(ctx, arg))) {
-  } else if (arg->is_null()) {
+  if (arg.is_null()) {
     expr_datum.set_null();
   } else {
     const ObObjType in_type = expr.args_[0]->datum_meta_.type_;
     if (ObUInt64Type == in_type || ObNumberType == in_type || ObDecimalIntType == in_type) {
       uint64_t val = 0;
       if (ObNumberType == in_type) {
-        OZ(number_uint64(number::ObNumber(arg->get_number()), val));
+        OZ(number_uint64(number::ObNumber(arg.get_number()), val));
       } else if (ObDecimalIntType == in_type) {
-        if (OB_FAIL(decimalint_uint64(expr.args_[0]->datum_meta_, arg, val))) {
+        if (OB_FAIL(decimalint_uint64(expr.args_[0]->datum_meta_, &arg, val))) {
         }
       } else {
-        val = arg->get_uint();
+        val = arg.get_uint();
       }
       const int64_t max_len = sizeof(uint64_t) * 2 + 1;
       char *buf = expr.get_str_res_mem(ctx, max_len);
@@ -198,19 +198,58 @@ int ObExprHex::eval_hex(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
     } else {
       ObEvalCtx::TempAllocGuard alloc_guard(ctx);
       if (!ob_is_text_tc(in_type)) {
-        if (OB_FAIL(ObDatumHexUtils::hex(expr, arg->get_string(), ctx,
+        if (OB_FAIL(ObDatumHexUtils::hex(expr, arg.get_string(), ctx,
                                          alloc_guard.get_allocator(), expr_datum))) {
         }
       } else { // text tc
         ObString str;
         if (OB_FAIL(ObTextStringHelper::read_real_string_data(ctx.exec_ctx_, alloc_guard.get_allocator(),
-                                                              *arg,
+                                                              arg,
                                                               expr.args_[0]->datum_meta_,
                                                               expr.args_[0]->obj_meta_.has_lob_header(),
                                                               str))) {
         } else if (OB_FAIL(ObDatumHexUtils::hex(expr, str, ctx,
                                                 alloc_guard.get_allocator(), expr_datum))) {
         }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObExprHex::eval_hex(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
+{
+  int ret = OB_SUCCESS;
+  ObDatum *arg = NULL;
+  if (OB_FAIL(expr.eval_param_value(ctx, arg))) {
+  } else {
+    ret = eval_hex_datum(expr, ctx, *arg, expr_datum);
+  }
+  return ret;
+}
+
+int ObExprHex::eval_hex_batch(const ObExpr &expr, ObEvalCtx &ctx,
+                              const ObBitVector &skip, const int64_t batch_size)
+{
+  int ret = OB_SUCCESS;
+  if (batch_size <= 0) {
+  } else if (OB_FAIL(expr.args_[0]->eval_batch(ctx, skip, batch_size))) {
+  } else {
+    ObDatum *results = expr.locate_batch_datums(ctx);
+    ObDatum *arg_datums = expr.args_[0]->locate_batch_datums(ctx);
+    const bool arg_is_batch = expr.args_[0]->is_batch_result();
+    ObBitVector &eval_flags = expr.get_evaluated_flags(ctx);
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      const ObDatum &arg = arg_is_batch ? arg_datums[i] : arg_datums[0];
+      if (OB_FAIL(eval_hex_datum(expr, ctx, arg, results[i]))) {
+      } else {
+        eval_flags.set(i);
       }
     }
   }

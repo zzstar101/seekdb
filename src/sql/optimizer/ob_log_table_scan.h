@@ -627,6 +627,7 @@ public:
 
 
   virtual int do_re_est_cost(EstimateCostInfo &param, double &card, double &op_cost, double &cost) override;
+  int cap_card_by_domain_topk();
 
   virtual int get_op_exprs(ObIArray<ObRawExpr*> &all_exprs) override;
   virtual int allocate_expr_post(ObAllocExprContext &ctx);

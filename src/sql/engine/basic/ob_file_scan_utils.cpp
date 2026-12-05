@@ -74,7 +74,10 @@ protected:
     if (gptr() < egptr()) {
       result = traits_type::to_int_type(*gptr());
     } else {
-      const ssize_t read_size = read(fd_, buffer_, sizeof(buffer_));
+      ssize_t read_size = 0;
+      do {
+        read_size = read(fd_, buffer_, sizeof(buffer_));
+      } while (read_size < 0 && EINTR == errno);
       if (read_size > 0) {
         setg(buffer_, buffer_, buffer_ + read_size);
         result = traits_type::to_int_type(*gptr());
@@ -523,7 +526,7 @@ std::string make_unique_column_name(const std::string &source_name,
   return candidate;
 }
 
-int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
+int json_node_to_value(ObIAllocator &allocator, const ObIJsonBase &node, ParsedValue &value)
 {
   int ret = OB_SUCCESS;
   value = ParsedValue();
@@ -586,9 +589,19 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       break;
     }
     case ObJsonNodeType::J_ARRAY:
-    case ObJsonNodeType::J_OBJECT:
-      ret = OB_NOT_SUPPORTED;
+    case ObJsonNodeType::J_OBJECT: {
+      ObJsonBuffer json_buf(&allocator);
+      if (OB_FAIL(node.print(json_buf, false))) {
+        LOG_WARN("failed to serialize nested jsonl value", K(ret));
+      } else if (json_buf.length() > static_cast<uint64_t>(MAX_FIELD_SIZE)) {
+        ret = OB_SIZE_OVERFLOW;
+      } else {
+        const ObString serialized = json_buf.string();
+        value.type_ = ObFileColumnType::VARCHAR;
+        value.text_.assign(serialized.ptr(), serialized.length());
+      }
       break;
+    }
     default:
       ret = OB_NOT_SUPPORTED;
       break;
@@ -624,7 +637,7 @@ int parse_json_object(const std::string &line, std::vector<ParsedJsonField> &fie
         ret = OB_ERR_UNEXPECTED;
       } else {
         field.name_.assign(key.ptr(), key.length());
-        if (OB_FAIL(json_node_to_value(*child, field.value_))) {
+        if (OB_FAIL(json_node_to_value(allocator, *child, field.value_))) {
           LOG_WARN("unsupported jsonl field value", K(ret), K(key));
         } else {
           fields.push_back(field);
@@ -810,7 +823,8 @@ int infer_jsonl_schema(const std::string &path,
           ObFileColumnSchema column;
           column.source_name_ = fields[field_idx].name_;
           column.column_name_ = make_unique_column_name(column.source_name_, columns.size(), columns);
-          column.nullable_ = row_count > 1;
+          column.nullable_ = row_count > 1
+              || ObFileColumnType::NULL_TYPE == fields[field_idx].value_.type_;
           column.type_ = fields[field_idx].value_.type_;
           column.max_length_ = fields[field_idx].value_.text_.length();
           columns.push_back(column);

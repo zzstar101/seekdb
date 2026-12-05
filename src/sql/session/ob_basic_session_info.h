@@ -17,6 +17,7 @@
 #ifndef OCEANBASE_SQL_SESSION_OB_BASIC_SESSION_INFO_H_
 #define OCEANBASE_SQL_SESSION_OB_BASIC_SESSION_INFO_H_
 
+#include <memory>
 #include "share/ob_define.h"
 #include "share/allocator/ob_reserve_arena.h"
 #include "lib/atomic/ob_atomic.h"
@@ -64,6 +65,7 @@ namespace sql
 class ObExprRegexpSessionVariables;
 class ObPCMemPctConf;
 class ObBasicSessionInfo;
+struct ParsedSysVarsSnapshot;
 class ObTenantSQLSessionMgr;
 class ObPhysicalPlan;
 class ObShowTraceSessionBuffer;
@@ -98,6 +100,7 @@ struct ObSessionNLSParams
 class ObExecContext;
 class ObSysVarInPC;
 class ObBasicSessionInfo;
+struct ParsedSysVarsSnapshot;
 
 enum ObDisconnectState
 {
@@ -130,6 +133,7 @@ enum ObSessionRetryStatus
 class ObBasicSessionInfo
 {
   OB_UNIS_VERSION_V(1);
+  friend struct ParsedSysVarsSnapshot;
 public:
   // 256KB ~= 4 * OB_COMMON_MEM_BLOCK_SIZE
   static const int64_t APPROX_MEM_USAGE_PER_SESSION = 256 * 1024L;
@@ -1734,6 +1738,7 @@ protected:
   bool need_reset_package_; // for dbms_session.reset_package
 
 private:
+  std::shared_ptr<const ParsedSysVarsSnapshot> sys_var_snapshot_;
   common::ObStringBuf base_sys_var_alloc_; // for variables names and statement names
   // Double buffer optimization
   common::ObStringBuf *inc_sys_var_alloc_[2]; // for values in sys variables update

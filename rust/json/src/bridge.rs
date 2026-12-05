@@ -482,6 +482,7 @@ pub mod ffi {
         fn object_keys_at_path(self: &Query, path: &Path) -> BinaryResult;
         fn contains(self: &Query, candidate: &Query) -> BoolResult;
         fn contains_at_path(self: &Query, candidate: &Query, path: &Path) -> BoolResult;
+        fn binary_contains_query(target_bin: &[u8], candidate: &Query) -> BoolResult;
         fn overlaps(self: &Query, other: &Query) -> BoolResult;
         fn member_of(self: &Query, target: &Query) -> BoolResult;
         fn search(self: &Query, target: &[u8], escape: u32, first_only: bool) -> BinaryResult;
@@ -502,6 +503,27 @@ impl ValueParseResult {
     fn status(&self) -> ffi::Status { self.state.as_ref().map_or_else(|(status, _)| *status, |_| ffi::Status::Ok) }
     fn byte_offset(&self) -> u64 { self.state.as_ref().err().map_or(0, |(_, offset)| *offset) }
 }
+fn binary_contains_query(target_bin: &[u8], candidate: &Query) -> ffi::BoolResult {
+    bool_result(match &candidate.state {
+        Ok(candidate_query) => match crate::BinaryDocument::new(target_bin) {
+            Ok(target_doc) => match (target_doc.root(), candidate_query.document.root()) {
+                (Ok(target_val), Ok(candidate_val)) => crate::compare::contains_with(
+                    target_val,
+                    candidate_val,
+                    &mut compare_database_temporal,
+                )
+                .map(Some)
+                .map_err(order_error),
+                (Err(error), _) | (_, Err(error)) => {
+                    Err((ffi::Status::InvalidBinary, error.byte_offset as u64, 0))
+                }
+            },
+            Err(error) => Err((ffi::Status::InvalidBinary, error.byte_offset as u64, 0)),
+        },
+        Err(error) => Err((error.0, error.1, 0)),
+    })
+}
+
 fn parse_value(input: &[u8], text: bool, max_depth: u32) -> Box<ValueParseResult> {
     let state = if text {
         crate::Value::from_text(input, ParseOptions { max_depth, ..ParseOptions::default() })

@@ -229,6 +229,81 @@ int ObLogTableScan::do_re_est_cost(EstimateCostInfo &param, double &card, double
         card = std::min(limit_count_double + offset_count_double, card);
       }
       card = std::max(card - offset_count_double, 0.0);
+      if (limit_count < 0) {
+        ObRawExpr *topk_limit_expr = NULL;
+        ObRawExpr *topk_offset_expr = NULL;
+        if (is_vec_idx_scan() && vector_index_info_.need_sort()
+            && OB_NOT_NULL(vector_index_info_.topk_limit_expr_)) {
+          topk_limit_expr = vector_index_info_.topk_limit_expr_;
+          topk_offset_expr = vector_index_info_.topk_offset_expr_;
+        } else if (is_text_retrieval_scan() && text_retrieval_info_.need_sort()
+            && OB_NOT_NULL(text_retrieval_info_.topk_limit_expr_)) {
+          topk_limit_expr = text_retrieval_info_.topk_limit_expr_;
+          topk_offset_expr = text_retrieval_info_.topk_offset_expr_;
+        }
+        if (OB_NOT_NULL(topk_limit_expr)) {
+          double topk_percent = -1.0;
+          int64_t topk_limit = -1;
+          int64_t topk_offset = 0;
+          if (OB_FAIL(get_limit_offset_value(NULL, topk_limit_expr, topk_offset_expr,
+                                             topk_percent, topk_limit, topk_offset))) {
+          } else if (topk_limit >= 0) {
+            const int64_t eff_part_cnt = std::max<int64_t>(part_count, 1);
+            if (eff_part_cnt == 1) {
+              double topk_lim_d = static_cast<double>(topk_limit);
+              double topk_off_d = static_cast<double>(std::max<int64_t>(topk_offset, 0));
+              card = std::min(topk_lim_d + topk_off_d, card);
+              card = std::max(card - topk_off_d, 0.0);
+            } else {
+              card = std::min(static_cast<double>(topk_limit) * static_cast<double>(eff_part_cnt), card);
+            }
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObLogTableScan::cap_card_by_domain_topk()
+{
+  int ret = OB_SUCCESS;
+  if (OB_NOT_NULL(limit_count_expr_)) {
+    // Normal pushed limit already handled via set_limit_offset / do_re_est_cost.
+  } else {
+    ObRawExpr *topk_limit_expr = NULL;
+    ObRawExpr *topk_offset_expr = NULL;
+    if (is_vec_idx_scan() && vector_index_info_.need_sort()
+        && OB_NOT_NULL(vector_index_info_.topk_limit_expr_)) {
+      topk_limit_expr = vector_index_info_.topk_limit_expr_;
+      topk_offset_expr = vector_index_info_.topk_offset_expr_;
+    } else if (is_text_retrieval_scan() && text_retrieval_info_.need_sort()
+        && OB_NOT_NULL(text_retrieval_info_.topk_limit_expr_)) {
+      topk_limit_expr = text_retrieval_info_.topk_limit_expr_;
+      topk_offset_expr = text_retrieval_info_.topk_offset_expr_;
+    }
+    if (OB_NOT_NULL(topk_limit_expr)) {
+      double topk_percent = -1.0;
+      int64_t topk_limit = -1;
+      int64_t topk_offset = 0;
+      if (OB_FAIL(get_limit_offset_value(NULL, topk_limit_expr, topk_offset_expr,
+                                         topk_percent, topk_limit, topk_offset))) {
+      } else if (topk_limit >= 0) {
+        int64_t part_count = 1;
+        if (OB_NOT_NULL(est_cost_info_)) {
+          part_count = std::max<int64_t>(est_cost_info_->index_meta_info_.index_part_count_, 1);
+        }
+        double capped = get_card();
+        if (part_count == 1) {
+          double topk_lim_d = static_cast<double>(topk_limit);
+          double topk_off_d = static_cast<double>(std::max<int64_t>(topk_offset, 0));
+          capped = std::min(topk_lim_d + topk_off_d, capped);
+          capped = std::max(capped - topk_off_d, 0.0);
+        } else {
+          capped = std::min(static_cast<double>(topk_limit) * static_cast<double>(part_count), capped);
+        }
+        set_card(capped);
+      }
     }
   }
   return ret;

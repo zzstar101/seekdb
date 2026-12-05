@@ -97,6 +97,19 @@ public:
                        common::ObArray<ObString> &contents,
                        common::ObIJsonBase *&config,
                        common::ObIJsonBase *&body) = 0;
+  virtual int get_body(common::ObIAllocator &allocator,
+                       common::ObString &model,
+                       common::ObIArray<common::ObIJsonBase *> &inputs,
+                       common::ObIJsonBase *&config,
+                       common::ObIJsonBase *&body)
+  {
+    UNUSED(allocator);
+    UNUSED(model);
+    UNUSED(inputs);
+    UNUSED(config);
+    UNUSED(body);
+    return OB_NOT_SUPPORTED;
+  }
 private:
   DISALLOW_COPY_AND_ASSIGN(ObAIFuncIEmbed);
 };

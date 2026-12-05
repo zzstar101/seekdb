@@ -833,7 +833,8 @@ int ObLoadDataResolver::resolve_empty_field_or_var_list_node(ObLoadDataStmt &loa
       if (OB_ISNULL(column_schema)) {
         ret = OB_ERR_UNEXPECTED;
       } else if (!column_schema->is_hidden()
-                 && !column_schema->is_invisible_column()) {
+                 && !column_schema->is_invisible_column()
+                 && !column_schema->is_ai_column()) {
         ObLoadDataStmt::FieldOrVarStruct tmp_struct;
         if (column_schema->is_virtual_generated_column()) {
           tmp_struct.is_table_column_ = false;

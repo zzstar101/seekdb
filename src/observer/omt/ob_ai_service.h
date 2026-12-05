@@ -27,9 +27,15 @@
 #include "share/ob_thread_pool.h"
 #include "lib/worker.h"
 #include "lib/lock/ob_thread_cond.h"
+#include "lib/lock/ob_mutex.h"
+#include <atomic>
 
 namespace oceanbase
 {
+namespace observer
+{
+class ObInnerSQLConnection;
+}
 namespace omt
 {
 
@@ -64,11 +70,14 @@ public:
 protected:
   void run1() override;
 private:
-  int process_one_round_(bool &did_work, int64_t &next_wait_us);
-  void wait_for_work_(const int64_t wait_us);
+  int ensure_startup_reclaimed_(observer::ObInnerSQLConnection &conn);
+  int process_one_round_(observer::ObInnerSQLConnection &conn, bool &did_work, int64_t &next_wait_us);
+  void wait_for_work_(const int64_t wait_us, const uint64_t observed_epoch);
   bool is_inited_;
   common::ObThreadCond worker_cond_;
-  bool wakeup_pending_;
+  uint64_t wakeup_epoch_;
+  lib::ObMutex claim_mutex_;
+  std::atomic<bool> startup_reclaimed_;
   DISALLOW_COPY_AND_ASSIGN(ObAiService);
 };
 

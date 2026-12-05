@@ -315,11 +315,8 @@ int ObTextRetrievalTokenIter::update_scan_param(const ObString &token, common::O
     } else if (OB_FAIL(ob_write_obj(allocator, tmp_obj, *scan_range.end_key_.get_obj_ptr()))) {
     } else if (!need_inv_idx_agg()) {
       // skip inverted index aggregate iterator
-    } else if (OB_FAIL(query::das_scan_reuse(inv_idx_agg_iter_))) {
-    } else if (OB_UNLIKELY(!inv_idx_agg_param_->key_ranges_.empty())) {
-      ret = OB_ERR_UNEXPECTED;
+    } else if (FALSE_IT(inv_idx_agg_param_->key_ranges_.reuse())) {
     } else if (OB_FAIL(inv_idx_agg_param_->key_ranges_.push_back(scan_range))) {
-    } else if (OB_FAIL(query::das_scan_rescan(inv_idx_agg_iter_))) {
     }
 
     if (OB_FAIL(ret)) {

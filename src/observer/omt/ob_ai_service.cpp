@@ -43,12 +43,17 @@ namespace
 {
 
 static const int64_t AI_WORKER_RECOVERY_SCAN_US = 60 * 1000 * 1000;
-static const int64_t AI_WORKER_BUSY_US = 10 * 1000;
+static const int64_t AI_WORKER_STARTUP_RETRY_US = 200 * 1000;
 static const int64_t AI_WORKER_LEASE_SECONDS = 300;
 static const int64_t AI_WORKER_MIN_THREAD_COUNT = 1;
 static const int64_t AI_WORKER_MAX_THREAD_COUNT = 64;
 static const int64_t AI_WORKER_MAX_RESULT_HEX_BYTES = 32 * 1024 * 1024;
 static const int64_t AI_WORKER_METADATA_QUERY_TIMEOUT_US = 1000 * 1000;
+static const int64_t AI_WORKER_BATCH_SCAN_LIMIT = 128;
+static const int64_t AI_WORKER_BATCH_MAX_GROUPS = 64;
+static const int64_t AI_WORKER_WRITEBACK_CHUNK = 16;
+static const int64_t AI_WORKER_BATCH_SQL_MAX_BYTES = 256 * 1024;
+static const int64_t AI_WORKER_LOCAL_CONFLICT_RETRIES = 8;
 
 static const char *AI_TASK_TABLE_ID = "table_id";
 static const char *AI_TASK_COLUMN_ID = "column_id";
@@ -66,17 +71,73 @@ static const char *AI_TASK_GMT_MODIFIED = "gmt_modified";
 struct ObAIWorkerTaskResult
 {
   ObAIWorkerTaskResult()
-      : column_id_(OB_INVALID_ID), stale_(false), schema_(NULL), retry_count_(0), eval_ret_(OB_SUCCESS), result_hex_()
+      : column_id_(OB_INVALID_ID), stale_(false), is_null_(false), schema_(NULL), retry_count_(0), eval_ret_(OB_SUCCESS), result_hex_()
   {}
   uint64_t column_id_;
   bool stale_;
+  bool is_null_;
   const schema::ObAIColumnSchema *schema_;
   int64_t retry_count_;
   int eval_ret_;
   ObString result_hex_;
-  TO_STRING_KV(KP_(schema), K_(retry_count), K_(eval_ret),
+  TO_STRING_KV(KP_(schema), K_(is_null), K_(retry_count), K_(eval_ret),
                "result_hex_length", result_hex_.length());
 };
+
+struct ObAIWorkerTaskGroup
+{
+  ObAIWorkerTaskGroup()
+      : request_hex_(), rowkey_predicate_(), tasks_()
+  {}
+  ObString request_hex_;
+  ObString rowkey_predicate_;
+  ObSEArray<ObAIWorkerTaskResult, 4> tasks_;
+};
+
+class ObAIWorkerTaskGroupList
+{
+public:
+  ObAIWorkerTaskGroupList() : groups_() {}
+  ~ObAIWorkerTaskGroupList() { reset(); }
+  void reset()
+  {
+    for (int64_t i = 0; i < groups_.count(); ++i) {
+      if (OB_NOT_NULL(groups_.at(i))) {
+        groups_.at(i)->~ObAIWorkerTaskGroup();
+      }
+    }
+    groups_.reset();
+  }
+  int push_back(ObAIWorkerTaskGroup *group) { return groups_.push_back(group); }
+  int64_t count() const { return groups_.count(); }
+  bool empty() const { return groups_.empty(); }
+  ObAIWorkerTaskGroup *at(int64_t idx) { return groups_.at(idx); }
+  const ObAIWorkerTaskGroup *at(int64_t idx) const { return groups_.at(idx); }
+private:
+  ObSEArray<ObAIWorkerTaskGroup *, 64> groups_;
+  DISALLOW_COPY_AND_ASSIGN(ObAIWorkerTaskGroupList);
+};
+
+struct ObAIWorkerTaskRef
+{
+  ObAIWorkerTaskRef() : group_idx_(0), task_idx_(0) {}
+  ObAIWorkerTaskRef(int64_t group_idx, int64_t task_idx)
+      : group_idx_(group_idx), task_idx_(task_idx)
+  {}
+  int64_t group_idx_;
+  int64_t task_idx_;
+};
+
+bool is_transient_writeback_conflict(const int err)
+{
+  return OB_TRY_LOCK_ROW_CONFLICT == err
+      || OB_ERR_EXCLUSIVE_LOCK_CONFLICT == err
+      || OB_TRANSACTION_SET_VIOLATION == err
+      || OB_DEAD_LOCK == err
+      || OB_TRANS_KILLED == err
+      || OB_TIMEOUT == err
+      || OB_SCHEMA_EAGAIN == err;
+}
 
 int append_ai_identifier(ObSqlString &sql, const ObString &identifier)
 {
@@ -192,9 +253,13 @@ int append_ai_task_group_predicate(ObSqlString &sql,
 }
 
 int finish_ai_worker_transaction(observer::ObInnerSQLConnection &conn,
-                                 const int work_ret)
+                                 const int work_ret,
+                                 bool *rollback_failed = NULL)
 {
   int ret = work_ret;
+  if (OB_NOT_NULL(rollback_failed)) {
+    *rollback_failed = false;
+  }
   if (OB_SUCCESS == work_ret) {
     if (OB_FAIL(conn.commit())) {
       LOG_WARN("failed to commit AI worker transaction", K(ret));
@@ -202,239 +267,390 @@ int finish_ai_worker_transaction(observer::ObInnerSQLConnection &conn,
   } else {
     const int rollback_ret = conn.rollback();
     if (OB_SUCCESS != rollback_ret) {
+      if (OB_NOT_NULL(rollback_failed)) {
+        *rollback_failed = true;
+      }
       LOG_WARN("failed to rollback AI worker transaction", K(rollback_ret),
                K(work_ret));
     }
   }
+  if (conn.get_session().get_in_transaction()) {
+    if (OB_NOT_NULL(rollback_failed)) {
+      *rollback_failed = true;
+    }
+    if (OB_SUCC(ret)) {
+      ret = OB_ERR_UNEXPECTED;
+    }
+    LOG_WARN("AI worker session remained in transaction after finish", K(ret));
+  }
   return ret;
 }
 
-int find_ai_task_candidate(observer::ObInnerSQLConnection &conn,
-                           ObIAllocator &allocator,
-                           bool &found,
-                           uint64_t &table_id,
-                           ObSqlString &rowkey_predicate,
-                           ObString &request_hex,
-                           int64_t &next_wait_us)
+class ObAIEvalSessionGuard
+{
+public:
+  explicit ObAIEvalSessionGuard(observer::ObInnerSQLConnection &conn)
+    : conn_(conn),
+      orig_sql_mode_(conn.get_session().get_sql_mode()),
+      orig_tz_buf_{'\0'},
+      orig_tz_len_(0),
+      tz_modified_(false)
+  {
+    ObString cur_tz;
+    if (OB_SUCCESS == conn_.get_session().get_sys_variable(share::SYS_VAR_TIME_ZONE, cur_tz)
+        && !cur_tz.empty()
+        && cur_tz.length() < static_cast<int32_t>(sizeof(orig_tz_buf_))) {
+      MEMCPY(orig_tz_buf_, cur_tz.ptr(), cur_tz.length());
+      orig_tz_len_ = cur_tz.length();
+    }
+  }
+
+  int apply(const ObSQLMode sql_mode, const ObString &time_zone)
+  {
+    int ret = OB_SUCCESS;
+    conn_.get_session().set_sql_mode(sql_mode);
+    if (!time_zone.empty()) {
+      if (OB_FAIL(conn_.set_session_variable(ObString::make_string("time_zone"), time_zone))) {
+        LOG_WARN("failed to restore AI expression time zone", K(ret), K(time_zone));
+      } else {
+        tz_modified_ = true;
+      }
+    }
+    return ret;
+  }
+
+  ~ObAIEvalSessionGuard()
+  {
+    conn_.get_session().set_sql_mode(orig_sql_mode_);
+    if (tz_modified_ && orig_tz_len_ > 0) {
+      (void)conn_.set_session_variable(
+          ObString::make_string("time_zone"), ObString(orig_tz_len_, orig_tz_buf_));
+    }
+  }
+
+private:
+  observer::ObInnerSQLConnection &conn_;
+  ObSQLMode orig_sql_mode_;
+  char orig_tz_buf_[128];
+  int32_t orig_tz_len_;
+  bool tz_modified_;
+};
+
+int append_ai_request_in_list(ObSqlString &sql, const ObIArray<ObString> &request_hexes)
+{
+  int ret = OB_SUCCESS;
+  if (request_hexes.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(sql.append("("))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < request_hexes.count(); ++i) {
+    const ObString &req = request_hexes.at(i);
+    if (!is_ai_hex_string(req, 32)) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("invalid AI task request id in batch", K(ret), K(req));
+    } else if (i > 0 && OB_FAIL(sql.append(", "))) {
+    } else if (OB_FAIL(sql.append_fmt("X'%.*s'", req.length(), req.ptr()))) {
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(sql.append(")"))) {
+  }
+  return ret;
+}
+
+int reclaim_orphaned_running_tasks(observer::ObInnerSQLConnection &conn)
+{
+  int ret = OB_SUCCESS;
+  int64_t affected_rows = 0;
+  ObSqlString sql;
+  if (OB_FAIL(sql.append("UPDATE "))) {
+  } else if (OB_FAIL(append_ai_task_table(sql))) {
+  } else if (OB_FAIL(sql.append_fmt(
+                 " SET `%s` = %d, `%s` = NULL, `%s` = NOW(6), `%s` = NOW(6)"
+                 " WHERE `%s` = %d",
+                 AI_TASK_STATE,
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
+                 AI_TASK_LEASE_TOKEN, AI_TASK_ELIGIBLE_TS, AI_TASK_GMT_MODIFIED,
+                 AI_TASK_STATE,
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING)))) {
+  } else if (OB_FAIL(conn.start_transaction())) {
+    LOG_WARN("failed to start startup AI task recovery transaction", K(ret));
+  } else {
+    conn.get_session().set_table_name_hidden(false);
+    if (OB_FAIL(conn.execute_write(sql.string(), affected_rows))) {
+      LOG_WARN("failed to reclaim orphaned running AI tasks on startup", K(ret));
+    }
+    ret = finish_ai_worker_transaction(conn, ret);
+    if (OB_SUCC(ret) && affected_rows > 0) {
+      LOG_INFO("reclaimed orphaned running AI column tasks after restart", K(affected_rows));
+    }
+  }
+  return ret;
+}
+
+int claim_ai_task_batch(observer::ObInnerSQLConnection &conn,
+                        ObIAllocator &allocator,
+                        uint64_t &table_id,
+                        ObIArray<ObString> &claimed_requests,
+                        char (&lease_hex)[33],
+                        bool &claimed,
+                        int64_t &next_wait_us)
 {
   int ret = OB_SUCCESS;
   ObSqlString sql;
-  found = false;
   table_id = OB_INVALID_ID;
-  rowkey_predicate.reset();
-  request_hex.reset();
+  claimed_requests.reset();
+  claimed = false;
   next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
+
+  conn.set_user_timeout(AI_WORKER_METADATA_QUERY_TIMEOUT_US);
+  DEFER(conn.set_user_timeout(0));
+  conn.get_session().set_table_name_hidden(false);
   if (OB_FAIL(sql.append_fmt(
-          "SELECT `%s` AS __ai_table_id, HEX(`%s`) AS __ai_request, "
-          "`%s` AS __ai_rowkey, "
-          "TIMESTAMPDIFF(MICROSECOND, NOW(6), `%s`) AS __ai_wait_us FROM ",
-          AI_TASK_TABLE_ID, AI_TASK_REQUEST_ID, AI_TASK_ROWKEY_PREDICATE,
-          AI_TASK_ELIGIBLE_TS))) {
-    LOG_WARN("failed to start AI task candidate SQL", K(ret));
+          "SELECT `%s` AS __ai_table_id, HEX(`%s`) AS __ai_request FROM ",
+          AI_TASK_TABLE_ID, AI_TASK_REQUEST_ID))) {
   } else if (OB_FAIL(append_ai_task_table(sql))) {
-    LOG_WARN("failed to append centralized AI task table", K(ret));
-  } else if (OB_SUCC(ret)
-             && OB_FAIL(sql.append_fmt(
-                    " WHERE `%s` IN (%d, %d, %d)"
-                    " ORDER BY `%s` LIMIT 1",
-                    AI_TASK_STATE,
-                    static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
-                    static_cast<int>(schema::AI_COLUMN_TASK_STATE_RETRY),
-                    static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING),
-                    AI_TASK_ELIGIBLE_TS))) {
-    LOG_WARN("failed to finish AI task candidate SQL", K(ret));
+  } else if (OB_FAIL(sql.append_fmt(
+                 " WHERE `%s` IN (%d, %d, %d) AND `%s` <= NOW(6) LIMIT %ld",
+                 AI_TASK_STATE,
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RETRY),
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING),
+                 AI_TASK_ELIGIBLE_TS, AI_WORKER_BATCH_SCAN_LIMIT))) {
+  } else {
+    ObISQLClient::ReadResult read_result;
+    sqlclient::ObMySQLResult *result = NULL;
+    if (OB_FAIL(conn.execute_read(sql.string(), read_result))) {
+      LOG_WARN("failed to scan eligible AI tasks", K(ret));
+    } else if (OB_ISNULL(result = read_result.get_result())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      int next_ret = OB_SUCCESS;
+      while (OB_SUCC(ret) && claimed_requests.count() < AI_WORKER_BATCH_MAX_GROUPS
+             && OB_SUCCESS == (next_ret = result->next())) {
+        int64_t row_table_id = OB_INVALID_ID;
+        ObString row_req;
+        if (OB_FAIL(result->get_int("__ai_table_id", row_table_id))) {
+        } else if (row_table_id <= 0) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (OB_FAIL(result->get_varchar("__ai_request", row_req))) {
+        } else if (!is_ai_hex_string(row_req, 32)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else {
+          const uint64_t tid = static_cast<uint64_t>(row_table_id);
+          if (OB_INVALID_ID == table_id) {
+            table_id = tid;
+          }
+          if (tid == table_id) {
+            bool dup = false;
+            for (int64_t i = 0; i < claimed_requests.count(); ++i) {
+              if (0 == claimed_requests.at(i).case_compare(row_req)) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              ObString req_copy;
+              if (OB_FAIL(ob_write_string(allocator, row_req, req_copy))) {
+              } else if (OB_FAIL(claimed_requests.push_back(req_copy))) {
+              }
+            }
+          }
+        }
+      }
+      if (OB_SUCC(ret) && OB_ITER_END != next_ret && claimed_requests.count() < AI_WORKER_BATCH_MAX_GROUPS) {
+        ret = next_ret;
+      }
+    }
+  }
+
+  if (OB_SUCC(ret) && claimed_requests.empty()) {
+    // No task is currently eligible; check when the earliest future task becomes eligible.
+    ObSqlString wait_sql;
+    ObISQLClient::ReadResult wait_read;
+    sqlclient::ObMySQLResult *wait_res = NULL;
+    if (OB_FAIL(wait_sql.append_fmt(
+            "SELECT MIN(TIMESTAMPDIFF(MICROSECOND, NOW(6), `%s`)) AS __ai_wait_us FROM ",
+            AI_TASK_ELIGIBLE_TS))) {
+    } else if (OB_FAIL(append_ai_task_table(wait_sql))) {
+    } else if (OB_FAIL(wait_sql.append_fmt(
+                   " WHERE `%s` IN (%d, %d, %d)",
+                   AI_TASK_STATE,
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_RETRY),
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING)))) {
+    } else if (OB_FAIL(conn.execute_read(wait_sql.string(), wait_read))) {
+      LOG_WARN("failed to query next AI task eligible delay", K(ret));
+    } else if (OB_ISNULL(wait_res = wait_read.get_result())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(wait_res->next())) {
+      if (OB_ITER_END == ret) {
+        ret = OB_SUCCESS;
+      }
+    } else {
+      int64_t wait_us = 0;
+      const int get_ret = wait_res->get_int("__ai_wait_us", wait_us);
+      if (OB_ERR_NULL_VALUE == get_ret) {
+        next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
+      } else if (OB_SUCCESS != get_ret) {
+        ret = get_ret;
+      } else if (wait_us <= 0) {
+        next_wait_us = 1000;
+      } else {
+        next_wait_us = std::min<int64_t>(AI_WORKER_RECOVERY_SCAN_US, wait_us);
+      }
+    }
+    return ret;
   }
 
   if (OB_SUCC(ret)) {
-    ObISQLClient::ReadResult read_result;
-    sqlclient::ObMySQLResult *result = NULL;
-    conn.get_session().set_table_name_hidden(false);
-    if (OB_FAIL(conn.execute_read(sql.string(), read_result))) {
-      LOG_WARN("failed to query AI task candidate", K(ret), K(sql));
-    } else if (OB_ISNULL(result = read_result.get_result())) {
-      ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("AI task candidate result is null", K(ret));
-    } else if (OB_FAIL(result->next())) {
-      if (OB_ITER_END == ret) {
-        ret = OB_SUCCESS;
-        LOG_DEBUG("AI worker scan found no centralized task", K(sql));
-      } else {
-        LOG_WARN("failed to read AI task candidate", K(ret));
-      }
+    ObSqlString claim_sql;
+    int64_t affected_rows = 0;
+    if (OB_FAIL(generate_ai_lease_id(lease_hex))) {
+    } else if (OB_FAIL(claim_sql.append("UPDATE "))) {
+    } else if (OB_FAIL(append_ai_task_table(claim_sql))) {
+    } else if (OB_FAIL(claim_sql.append_fmt(
+                   " SET `%s` = %d, `%s` = X'%s',"
+                   " `%s` = DATE_ADD(NOW(6), INTERVAL %ld SECOND),"
+                   " `%s` = NOW(6) WHERE `%s` = %lu AND `%s` IN ",
+                   AI_TASK_STATE,
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING),
+                   AI_TASK_LEASE_TOKEN, lease_hex,
+                   AI_TASK_ELIGIBLE_TS, AI_WORKER_LEASE_SECONDS,
+                   AI_TASK_GMT_MODIFIED,
+                   AI_TASK_TABLE_ID, table_id, AI_TASK_REQUEST_ID))) {
+    } else if (OB_FAIL(append_ai_request_in_list(claim_sql, claimed_requests))) {
+    } else if (OB_FAIL(claim_sql.append_fmt(
+                   " AND `%s` <= NOW(6) AND `%s` IN (%d, %d, %d)",
+                   AI_TASK_ELIGIBLE_TS, AI_TASK_STATE,
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_RETRY),
+                   static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING)))) {
+    } else if (OB_FAIL(conn.start_transaction())) {
+      LOG_WARN("failed to start AI task batch claim transaction", K(ret));
     } else {
-      ObString request_value;
-      ObString rowkey_value;
-      int64_t table_id_value = OB_INVALID_ID;
-      int64_t wait_us = 0;
-      if (OB_FAIL(result->get_int("__ai_table_id", table_id_value))) {
-        LOG_WARN("failed to read AI task table id", K(ret));
-      } else if (table_id_value <= 0) {
-        ret = OB_ERR_UNEXPECTED;
-        LOG_WARN("AI task table id is invalid", K(ret), K(table_id_value));
-      } else if (FALSE_IT(table_id = static_cast<uint64_t>(table_id_value))) {
-      } else if (OB_FAIL(result->get_varchar("__ai_request", request_value))) {
-        LOG_WARN("failed to read AI task request id", K(ret));
-      } else if (!is_ai_hex_string(request_value, 32)) {
-        ret = OB_ERR_UNEXPECTED;
-        LOG_WARN("AI task request id is not valid hex", K(ret),
-                 K(request_value));
-      } else if (OB_FAIL(result->get_varchar("__ai_rowkey", rowkey_value))) {
-        LOG_WARN("failed to read AI task rowkey predicate", K(ret));
-      } else if (OB_FAIL(result->get_int("__ai_wait_us", wait_us))) {
-        LOG_WARN("failed to read AI task eligible delay", K(ret));
-      } else if (OB_FAIL(ob_write_string(allocator, request_value,
-                                         request_hex))) {
-        LOG_WARN("failed to copy AI request id", K(ret));
-      } else if (OB_FAIL(rowkey_predicate.append(rowkey_value))) {
-        LOG_WARN("failed to copy AI rowkey predicate", K(ret));
+      conn.get_session().set_table_name_hidden(false);
+      if (OB_FAIL(conn.execute_write(claim_sql.string(), affected_rows))) {
+        LOG_WARN("failed to claim AI task batch", K(ret), K(table_id));
       } else {
-        next_wait_us = std::min<int64_t>(
-            AI_WORKER_RECOVERY_SCAN_US, std::max<int64_t>(0, wait_us));
-        found = wait_us <= 0;
-        LOG_DEBUG("AI worker inspected task candidate", K(table_id),
-                  K(request_hex), K(wait_us), K(found), K(next_wait_us));
-        if (found) {
-          LOG_INFO("AI worker found task candidate", K(table_id), K(request_hex));
-        }
+        claimed = affected_rows > 0;
+      }
+      ret = finish_ai_worker_transaction(conn, ret);
+      if (OB_FAIL(ret)) {
+        claimed = false;
+      } else if (!claimed) {
+        // Scanned rows were concurrently updated/deleted before claim; rescan promptly.
+        next_wait_us = 1000;
       }
     }
   }
   return ret;
 }
 
-int claim_ai_task_group(observer::ObInnerSQLConnection &conn,
-                        const uint64_t table_id,
-                        const ObString &request_hex,
-                        const char *lease_hex,
-                        bool &claimed)
+int delete_claimed_ai_task_batch(observer::ObInnerSQLConnection &conn,
+                                 const uint64_t table_id,
+                                 const ObIArray<ObString> &claimed_requests,
+                                 const char *lease_hex)
 {
   int ret = OB_SUCCESS;
-  int work_ret = OB_SUCCESS;
   int64_t affected_rows = 0;
   ObSqlString sql;
-  claimed = false;
-  if (OB_ISNULL(lease_hex)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(sql.append("UPDATE "))) {
-    LOG_WARN("failed to start AI task claim SQL", K(ret));
+  if (OB_FAIL(sql.append("DELETE FROM "))) {
   } else if (OB_FAIL(append_ai_task_table(sql))) {
-    LOG_WARN("failed to append centralized AI task table", K(ret));
+  } else if (OB_FAIL(sql.append_fmt(" WHERE `%s` = %lu AND `%s` IN ",
+                                    AI_TASK_TABLE_ID, table_id, AI_TASK_REQUEST_ID))) {
+  } else if (OB_FAIL(append_ai_request_in_list(sql, claimed_requests))) {
+  } else if (OB_FAIL(sql.append_fmt(" AND `%s` = X'%s'", AI_TASK_LEASE_TOKEN, lease_hex))) {
+  } else if (OB_FAIL(conn.start_transaction())) {
+  } else {
+    conn.get_session().set_table_name_hidden(false);
+    if (OB_FAIL(conn.execute_write(sql.string(), affected_rows))) {
+      LOG_WARN("failed to remove stale claimed AI task batch", K(ret), K(table_id));
+    }
+    ret = finish_ai_worker_transaction(conn, ret);
+  }
+  return ret;
+}
+
+int fetch_claimed_ai_task_groups(observer::ObInnerSQLConnection &conn,
+                                 ObIAllocator &allocator,
+                                 const schema::ObTableSchema &base_schema,
+                                 const uint64_t table_id,
+                                 const ObIArray<ObString> &claimed_requests,
+                                 const char *lease_hex,
+                                 ObAIWorkerTaskGroupList &groups)
+{
+  int ret = OB_SUCCESS;
+  ObSqlString sql;
+  groups.reset();
+  if (OB_FAIL(sql.append_fmt(
+          "SELECT HEX(`%s`) AS __ai_request, `%s` AS __ai_rowkey,"
+          " `%s` AS __ai_column_id, `%s` AS __ai_spec_version,"
+          " `%s` AS __ai_retry_count FROM ",
+          AI_TASK_REQUEST_ID, AI_TASK_ROWKEY_PREDICATE,
+          AI_TASK_COLUMN_ID, AI_TASK_SPEC_VERSION, AI_TASK_RETRY_COUNT))) {
+  } else if (OB_FAIL(append_ai_task_table(sql))) {
+  } else if (OB_FAIL(sql.append_fmt(" WHERE `%s` = %lu AND `%s` IN ",
+                                    AI_TASK_TABLE_ID, table_id, AI_TASK_REQUEST_ID))) {
+  } else if (OB_FAIL(append_ai_request_in_list(sql, claimed_requests))) {
   } else if (OB_FAIL(sql.append_fmt(
-                 " SET `%s` = %d, `%s` = X'%s',"
-                 " `%s` = DATE_ADD(NOW(6), INTERVAL %ld SECOND),"
-                 " `%s` = NOW(6) WHERE ",
+                 " AND `%s` = %d AND `%s` = X'%s' ORDER BY `%s`, `%s`",
                  AI_TASK_STATE,
                  static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING),
                  AI_TASK_LEASE_TOKEN, lease_hex,
-                 AI_TASK_ELIGIBLE_TS, AI_WORKER_LEASE_SECONDS,
-                 AI_TASK_GMT_MODIFIED))) {
-    LOG_WARN("failed to append AI task claim values", K(ret));
-  } else if (OB_FAIL(append_ai_task_group_predicate(
-                 sql, table_id, request_hex))) {
-    LOG_WARN("failed to append AI task claim key", K(ret));
-  } else if (OB_FAIL(sql.append_fmt(
-                 " AND `%s` <= NOW(6) AND `%s` IN (%d, %d, %d)",
-                 AI_TASK_ELIGIBLE_TS, AI_TASK_STATE,
-                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
-                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RETRY),
-                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING)))) {
-    LOG_WARN("failed to finish AI task claim SQL", K(ret));
-  }
-  if (OB_SUCC(ret) && OB_FAIL(conn.start_transaction())) {
-    LOG_WARN("failed to start AI task claim transaction", K(ret));
-  } else if (OB_SUCC(ret)) {
-    conn.get_session().set_table_name_hidden(false);
-    if (OB_FAIL(conn.execute_write(sql.string(), affected_rows))) {
-      LOG_WARN("failed to claim AI task group", K(ret), K(sql));
-    } else {
-      claimed = affected_rows > 0;
-    }
-    work_ret = ret;
-    ret = finish_ai_worker_transaction(conn, work_ret);
-    if (OB_FAIL(ret)) {
-      claimed = false;
-    }
-  }
-  return ret;
-}
-
-int fetch_claimed_ai_tasks(observer::ObInnerSQLConnection &conn,
-                           const schema::ObTableSchema &base_schema,
-                           const uint64_t table_id,
-                           const ObString &request_hex,
-                           const char *lease_hex,
-                           ObIArray<ObAIWorkerTaskResult> &tasks,
-                           bool &stale)
-{
-  int ret = OB_SUCCESS;
-  ObSqlString sql;
-  tasks.reset();
-  stale = false;
-  if (OB_FAIL(sql.append_fmt(
-          "SELECT `%s` AS __ai_column_id, `%s` AS __ai_spec_version,"
-          " `%s` AS __ai_retry_count FROM ",
-          AI_TASK_COLUMN_ID, AI_TASK_SPEC_VERSION, AI_TASK_RETRY_COUNT))) {
-    LOG_WARN("failed to start claimed AI task SQL", K(ret));
-  } else if (OB_FAIL(append_ai_task_table(sql))) {
-    LOG_WARN("failed to append centralized claimed AI task table", K(ret));
-  } else if (OB_FAIL(sql.append(" WHERE "))) {
-    LOG_WARN("failed to append claimed AI task WHERE", K(ret));
-  } else if (OB_FAIL(append_ai_task_group_predicate(
-                 sql, table_id, request_hex))) {
-    LOG_WARN("failed to append claimed AI task key", K(ret));
-  } else if (OB_FAIL(sql.append_fmt(
-                 " AND `%s` = %d AND `%s` = X'%s' ORDER BY `%s`",
-                 AI_TASK_STATE,
-                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING),
-                 AI_TASK_LEASE_TOKEN, lease_hex, AI_TASK_COLUMN_ID))) {
-    LOG_WARN("failed to finish claimed AI task SQL", K(ret));
-  }
-  if (OB_SUCC(ret)) {
+                 AI_TASK_REQUEST_ID, AI_TASK_COLUMN_ID))) {
+  } else {
     ObISQLClient::ReadResult read_result;
     sqlclient::ObMySQLResult *result = NULL;
     conn.get_session().set_table_name_hidden(false);
     if (OB_FAIL(conn.execute_read(sql.string(), read_result))) {
-      LOG_WARN("failed to fetch claimed AI tasks", K(ret), K(sql));
+      LOG_WARN("failed to fetch claimed AI task batch", K(ret), K(table_id));
     } else if (OB_ISNULL(result = read_result.get_result())) {
       ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("claimed AI task result is null", K(ret));
     } else {
       int next_ret = OB_SUCCESS;
       while (OB_SUCC(ret) && OB_SUCCESS == (next_ret = result->next())) {
+        ObString req_val;
+        ObString rowkey_val;
         int64_t column_id = OB_INVALID_ID;
         int64_t spec_version = 0;
         ObAIWorkerTaskResult task;
-        if (tasks.count() >= OB_MAX_COLUMN_NUMBER) {
+        if (OB_FAIL(result->get_varchar("__ai_request", req_val))) {
+        } else if (!is_ai_hex_string(req_val, 32)) {
           ret = OB_ERR_UNEXPECTED;
-          LOG_WARN("claimed AI task group exceeds column limit", K(ret),
-                   K(tasks.count()), K(OB_MAX_COLUMN_NUMBER));
-        } else if (OB_FAIL(result->get_int(
-                       "__ai_column_id", column_id))) {
-          LOG_WARN("failed to read claimed AI column id", K(ret));
-        } else if (OB_FAIL(result->get_int(
-                       "__ai_spec_version", spec_version))) {
-          LOG_WARN("failed to read claimed AI spec version", K(ret));
+        } else if (OB_FAIL(result->get_varchar("__ai_rowkey", rowkey_val))) {
+        } else if (OB_FAIL(result->get_int("__ai_column_id", column_id))) {
+        } else if (OB_FAIL(result->get_int("__ai_spec_version", spec_version))) {
         } else if (column_id <= 0 || spec_version < 0) {
           ret = OB_ERR_UNEXPECTED;
-          LOG_WARN("claimed AI task metadata is invalid", K(ret),
-                   K(column_id), K(spec_version));
-        } else if (OB_FAIL(result->get_int(
-                       "__ai_retry_count", task.retry_count_))) {
-          LOG_WARN("failed to read claimed AI retry count", K(ret));
+        } else if (OB_FAIL(result->get_int("__ai_retry_count", task.retry_count_))) {
         } else {
           task.column_id_ = static_cast<uint64_t>(column_id);
           task.schema_ = base_schema.get_ai_column_schema(task.column_id_);
           task.stale_ = OB_ISNULL(task.schema_) || task.schema_->get_spec_version() != spec_version;
-          if (OB_FAIL(tasks.push_back(task))) {
-            LOG_WARN("failed to append claimed AI task", K(ret));
+          if (groups.empty()
+              || 0 != groups.at(groups.count() - 1)->request_hex_.case_compare(req_val)) {
+            ObAIWorkerTaskGroup *new_group = OB_NEWx(ObAIWorkerTaskGroup, &allocator);
+            if (OB_ISNULL(new_group)) {
+              ret = OB_ALLOCATE_MEMORY_FAILED;
+            } else if (OB_FAIL(ob_write_string(allocator, req_val, new_group->request_hex_))) {
+              new_group->~ObAIWorkerTaskGroup();
+            } else if (OB_FAIL(ob_write_string(allocator, rowkey_val, new_group->rowkey_predicate_))) {
+              new_group->~ObAIWorkerTaskGroup();
+            } else if (OB_FAIL(groups.push_back(new_group))) {
+              new_group->~ObAIWorkerTaskGroup();
+            }
+          }
+          if (OB_SUCC(ret)) {
+            ObAIWorkerTaskGroup &cur_group = *groups.at(groups.count() - 1);
+            if (cur_group.tasks_.count() >= OB_MAX_COLUMN_NUMBER) {
+              ret = OB_ERR_UNEXPECTED;
+            } else if (OB_FAIL(cur_group.tasks_.push_back(task))) {
+            }
           }
         }
       }
       if (OB_SUCC(ret) && OB_ITER_END != next_ret) {
         ret = next_ret;
-        LOG_WARN("failed while iterating claimed AI tasks", K(ret));
-      } else if (OB_SUCC(ret) && tasks.empty()) {
-        stale = true;
       }
     }
   }
@@ -523,13 +739,8 @@ int evaluate_ai_task(observer::ObInnerSQLConnection &conn,
     sqlclient::ObMySQLResult *result = NULL;
     sql::ObSQLSessionInfo &session = conn.get_session();
     session.set_table_name_hidden(false);
-    session.set_sql_mode(task.schema_->get_sql_mode());
-    if (!task.schema_->get_time_zone().empty()
-        && OB_FAIL(conn.set_session_variable(
-               ObString::make_string("time_zone"),
-               task.schema_->get_time_zone()))) {
-      LOG_WARN("failed to restore AI expression time zone", K(ret),
-               K(task.schema_->get_time_zone()));
+    ObAIEvalSessionGuard eval_guard(conn);
+    if (OB_FAIL(eval_guard.apply(task.schema_->get_sql_mode(), task.schema_->get_time_zone()))) {
     } else if (OB_FAIL(conn.execute_read(sql.string(), read_result))) {
       LOG_WARN("failed to evaluate AI column task", K(ret),
                K(task.schema_->get_table_id()),
@@ -546,7 +757,12 @@ int evaluate_ai_task(observer::ObInnerSQLConnection &conn,
       }
     } else {
       ObString result_hex;
-      if (OB_FAIL(result->get_varchar("__ai_result", result_hex))) {
+      const int get_ret = result->get_varchar("__ai_result", result_hex);
+      if (OB_ERR_NULL_VALUE == get_ret) {
+        task.is_null_ = true;
+        task.result_hex_.reset();
+      } else if (OB_SUCCESS != get_ret) {
+        ret = get_ret;
         LOG_WARN("failed to read AI result", K(ret));
       } else if (!is_ai_hex_value(result_hex)) {
         ret = OB_ERR_UNEXPECTED;
@@ -563,7 +779,149 @@ int evaluate_ai_task(observer::ObInnerSQLConnection &conn,
                      allocator, result_hex, task.result_hex_))) {
         LOG_WARN("failed to copy AI result", K(ret), K(result_hex.length()));
       } else {
+        task.is_null_ = false;
         total_result_hex_bytes += result_hex.length();
+      }
+    }
+  }
+  return ret;
+}
+
+int evaluate_ai_tasks_batch(observer::ObInnerSQLConnection &conn,
+                            ObIAllocator &allocator,
+                            const schema::ObDatabaseSchema &database_schema,
+                            const schema::ObTableSchema &base_schema,
+                            const schema::ObAIColumnSchema &col_schema,
+                            ObAIWorkerTaskGroupList &groups,
+                            const ObIArray<ObAIWorkerTaskRef> &refs,
+                            int64_t &total_result_hex_bytes)
+{
+  int ret = OB_SUCCESS;
+  const schema::ObColumnSchemaV2 *request_column =
+      base_schema.get_column_schema(col_schema.get_request_column_id());
+  const schema::ObColumnSchemaV2 *spec_column =
+      base_schema.get_column_schema(col_schema.get_result_spec_column_id());
+  const schema::ObColumnSchemaV2 *state_column =
+      base_schema.get_column_schema(col_schema.get_state_column_id());
+  ObSqlString sql;
+  if (refs.empty()) {
+    return OB_SUCCESS;
+  } else if (OB_ISNULL(request_column) || OB_ISNULL(spec_column) || OB_ISNULL(state_column)
+             || col_schema.get_normalized_expr().empty()) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(sql.append("SELECT HEX("))) {
+  } else if (OB_FAIL(append_ai_identifier(sql, request_column->get_column_name_str()))) {
+  } else if (OB_FAIL(sql.append_fmt(") AS __ai_req, HEX((%.*s)) AS __ai_result FROM ",
+                                    col_schema.get_normalized_expr().length(),
+                                    col_schema.get_normalized_expr().ptr()))) {
+  } else if (OB_FAIL(append_ai_qualified_table(sql, database_schema.get_database_name_str(),
+                                               base_schema.get_table_name_str()))) {
+  } else if (OB_FAIL(sql.append(" WHERE ("))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < refs.count(); ++i) {
+    const ObAIWorkerTaskGroup &grp = *groups.at(refs.at(i).group_idx_);
+    if (i > 0 && OB_FAIL(sql.append(" OR "))) {
+    } else if (OB_FAIL(sql.append_fmt("((%.*s) AND ",
+                                      grp.rowkey_predicate_.length(),
+                                      grp.rowkey_predicate_.ptr()))) {
+    } else if (OB_FAIL(append_ai_identifier(sql, request_column->get_column_name_str()))) {
+    } else if (OB_FAIL(sql.append_fmt(" = X'%.*s')",
+                                      grp.request_hex_.length(),
+                                      grp.request_hex_.ptr()))) {
+    } else if (sql.length() > AI_WORKER_BATCH_SQL_MAX_BYTES) {
+      ret = OB_SIZE_OVERFLOW;
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (OB_FAIL(sql.append(") AND "))) {
+    } else if (OB_FAIL(append_ai_identifier(sql, spec_column->get_column_name_str()))) {
+    } else if (OB_FAIL(sql.append_fmt(" = %ld AND ", col_schema.get_spec_version()))) {
+    } else if (OB_FAIL(append_ai_identifier(sql, state_column->get_column_name_str()))) {
+    } else if (OB_FAIL(sql.append_fmt(" = %d",
+                                      static_cast<int>(schema::AI_COLUMN_VALUE_STATE_PENDING)))) {
+    }
+  }
+
+  ObSEArray<bool, 64> matched;
+  ObSEArray<bool, 64> out_is_null;
+  ObSEArray<ObString, 64> out_hex;
+  int64_t batch_hex_bytes = 0;
+  if (OB_SUCC(ret)) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < refs.count(); ++i) {
+      if (OB_FAIL(matched.push_back(false))) {
+      } else if (OB_FAIL(out_is_null.push_back(false))) {
+      } else if (OB_FAIL(out_hex.push_back(ObString()))) {
+      }
+    }
+  }
+
+  if (OB_SUCC(ret)) {
+    ObISQLClient::ReadResult read_result;
+    sqlclient::ObMySQLResult *result = NULL;
+    sql::ObSQLSessionInfo &session = conn.get_session();
+    session.set_table_name_hidden(false);
+    ObAIEvalSessionGuard eval_guard(conn);
+    if (OB_FAIL(eval_guard.apply(col_schema.get_sql_mode(), col_schema.get_time_zone()))) {
+    } else if (OB_FAIL(conn.execute_read(sql.string(), read_result))) {
+    } else if (OB_ISNULL(result = read_result.get_result())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      int next_ret = OB_SUCCESS;
+      while (OB_SUCC(ret) && OB_SUCCESS == (next_ret = result->next())) {
+        ObString row_req;
+        ObString result_hex;
+        bool is_null = false;
+        if (OB_FAIL(result->get_varchar("__ai_req", row_req))) {
+        } else {
+          const int get_ret = result->get_varchar("__ai_result", result_hex);
+          if (OB_ERR_NULL_VALUE == get_ret) {
+            is_null = true;
+          } else if (OB_SUCCESS != get_ret) {
+            ret = get_ret;
+          } else if (!is_ai_hex_value(result_hex)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (result_hex.length() > AI_WORKER_MAX_RESULT_HEX_BYTES
+                     || total_result_hex_bytes + batch_hex_bytes
+                            > AI_WORKER_MAX_RESULT_HEX_BYTES - result_hex.length()) {
+            ret = OB_SIZE_OVERFLOW;
+          }
+        }
+        if (OB_SUCC(ret)) {
+          for (int64_t i = 0; OB_SUCC(ret) && i < refs.count(); ++i) {
+            const ObAIWorkerTaskGroup &grp = *groups.at(refs.at(i).group_idx_);
+            if (0 == grp.request_hex_.case_compare(row_req)) {
+              matched.at(i) = true;
+              out_is_null.at(i) = is_null;
+              if (!is_null) {
+                if (OB_FAIL(ob_write_string(allocator, result_hex, out_hex.at(i)))) {
+                } else {
+                  batch_hex_bytes += result_hex.length();
+                }
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (OB_SUCC(ret) && OB_ITER_END != next_ret) {
+        ret = next_ret;
+      }
+    }
+  }
+
+  if (OB_SUCC(ret)) {
+    total_result_hex_bytes += batch_hex_bytes;
+    for (int64_t i = 0; i < refs.count(); ++i) {
+      ObAIWorkerTaskResult &task =
+          groups.at(refs.at(i).group_idx_)->tasks_.at(refs.at(i).task_idx_);
+      if (!matched.at(i)) {
+        task.stale_ = true;
+        task.eval_ret_ = OB_SUCCESS;
+      } else {
+        task.stale_ = false;
+        task.is_null_ = out_is_null.at(i);
+        task.result_hex_ = out_hex.at(i);
+        task.eval_ret_ = OB_SUCCESS;
       }
     }
   }
@@ -758,14 +1116,14 @@ int update_ai_results(observer::ObInnerSQLConnection &conn,
     } else if (OB_FAIL(append_ai_identifier(
                    update_sql, result_column->get_column_name_str()))) {
       LOG_WARN("failed to append AI result column", K(ret));
-    } else if (OB_SUCCESS == task.eval_ret_
+    } else if (OB_SUCCESS == task.eval_ret_ && !task.is_null_
                && OB_FAIL(update_sql.append_fmt(
                       " = CONVERT(X'%.*s' USING utf8mb4), ",
                       task.result_hex_.length(), task.result_hex_.ptr()))) {
       LOG_WARN("failed to append AI result value", K(ret));
-    } else if (OB_SUCCESS != task.eval_ret_
+    } else if ((OB_SUCCESS != task.eval_ret_ || task.is_null_)
                && OB_FAIL(update_sql.append(" = NULL, "))) {
-      LOG_WARN("failed to append terminal AI null result", K(ret));
+      LOG_WARN("failed to append AI null result", K(ret));
     } else if (OB_FAIL(append_ai_identifier(
                    update_sql, state_column->get_column_name_str()))) {
       LOG_WARN("failed to append AI value state column", K(ret));
@@ -793,31 +1151,133 @@ int update_ai_results(observer::ObInnerSQLConnection &conn,
   return ret;
 }
 
-// Lock the persisted definition in the writeback transaction. A concurrent
-// redefinition updates this same row, so its commit orders publication.
-int lock_ai_definition(observer::ObInnerSQLConnection &conn,
-                       const schema::ObAIColumnSchema &definition, bool &current)
+// Read the persisted definitions without a table-wide FOR UPDATE lock so
+// multiple AI workers can write back concurrently. Base-row spec_version and
+// table-level DDL locks still order concurrent redefinition.
+int load_active_ai_spec_versions(observer::ObInnerSQLConnection &conn,
+                                 const uint64_t table_id,
+                                 ObIArray<uint64_t> &col_ids,
+                                 ObIArray<int64_t> &spec_versions)
 {
   int ret = OB_SUCCESS;
   ObSqlString sql;
   ObISQLClient::ReadResult rows;
-  sqlclient::ObMySQLResult *result = nullptr;
-  int64_t version = 0;
-  current = false;
-  if (OB_FAIL(sql.assign_fmt("SELECT spec_version FROM oceanbase.%s WHERE table_id = %lu"
-                             " AND column_id = %lu FOR UPDATE", OB_ALL_AI_COLUMN_TNAME,
-                             schema::ObSchemaUtils::get_extract_schema_id(definition.get_table_id()),
-                             definition.get_column_id()))) {
-  } else if (OB_FAIL(conn.execute_read(sql.string(), rows))) {
-  } else if (OB_ISNULL(result = rows.get_result())) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(result->next())) {
-    if (OB_ITER_END == ret) {
-      ret = OB_SUCCESS;
-    }
-  } else if (OB_FAIL(result->get_int("spec_version", version))) {
+  sqlclient::ObMySQLResult *result = NULL;
+  col_ids.reset();
+  spec_versions.reset();
+  if (OB_FAIL(sql.assign_fmt(
+          "SELECT column_id, spec_version FROM oceanbase.%s WHERE table_id = %lu",
+          OB_ALL_AI_COLUMN_TNAME,
+          schema::ObSchemaUtils::get_extract_schema_id(table_id)))) {
   } else {
-    current = version == definition.get_spec_version();
+    conn.get_session().set_table_name_hidden(false);
+    if (OB_FAIL(conn.execute_read(sql.string(), rows))) {
+    } else if (OB_ISNULL(result = rows.get_result())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      int next_ret = OB_SUCCESS;
+      while (OB_SUCC(ret) && OB_SUCCESS == (next_ret = result->next())) {
+        int64_t col_id = 0;
+        int64_t spec_ver = 0;
+        if (OB_FAIL(result->get_int("column_id", col_id))) {
+        } else if (OB_FAIL(result->get_int("spec_version", spec_ver))) {
+        } else if (OB_FAIL(col_ids.push_back(static_cast<uint64_t>(col_id)))) {
+        } else if (OB_FAIL(spec_versions.push_back(spec_ver))) {
+        }
+      }
+      if (OB_SUCC(ret) && OB_ITER_END != next_ret) {
+        ret = next_ret;
+      }
+    }
+  }
+  return ret;
+}
+
+bool is_ai_spec_active(const ObIArray<uint64_t> &col_ids,
+                       const ObIArray<int64_t> &spec_versions,
+                       const schema::ObAIColumnSchema &definition)
+{
+  for (int64_t i = 0; i < col_ids.count(); ++i) {
+    if (col_ids.at(i) == definition.get_column_id()) {
+      return spec_versions.at(i) == definition.get_spec_version();
+    }
+  }
+  return false;
+}
+
+int writeback_ai_task_group_in_tx(observer::ObInnerSQLConnection &conn,
+                                  const schema::ObDatabaseSchema &database_schema,
+                                  const schema::ObTableSchema &base_schema,
+                                  const uint64_t table_id,
+                                  const ObString &rowkey_predicate,
+                                  const ObString &request_hex,
+                                  const char *lease_hex,
+                                  const ObIArray<ObAIWorkerTaskResult> &tasks,
+                                  bool &specs_verified,
+                                  ObIArray<uint64_t> &active_col_ids,
+                                  ObIArray<int64_t> &active_spec_versions)
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<const ObAIWorkerTaskResult *, 4> current;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+    const ObAIWorkerTaskResult &task = tasks.at(i);
+    if (!task.stale_ && OB_NOT_NULL(task.schema_) && OB_FAIL(current.push_back(&task))) {
+    }
+  }
+  conn.get_session().set_table_name_hidden(false);
+  if (OB_SUCC(ret) && !current.empty()
+      && OB_FAIL(select_current_ai_tasks(conn, database_schema, base_schema, rowkey_predicate,
+                                         request_hex, current))) {
+    LOG_WARN("failed to verify AI request on the base row", K(ret), K(table_id));
+  }
+  // Verify active spec_versions AFTER select_current_ai_tasks acquires the base
+  // table ROW_EXCLUSIVE lock so concurrent ALTER TABLE MODIFY AI COLUMN cannot
+  // commit a newer spec_version between validation and update_ai_results.
+  if (OB_SUCC(ret) && !current.empty()) {
+    if (!specs_verified) {
+      if (OB_FAIL(load_active_ai_spec_versions(conn, table_id, active_col_ids, active_spec_versions))) {
+        LOG_WARN("failed to load active AI column spec versions", K(ret), K(table_id));
+      } else {
+        specs_verified = true;
+      }
+    }
+    if (OB_SUCC(ret)) {
+      ObSEArray<const ObAIWorkerTaskResult *, 4> active_current;
+      for (int64_t i = 0; OB_SUCC(ret) && i < current.count(); ++i) {
+        const ObAIWorkerTaskResult *task = current.at(i);
+        if (OB_NOT_NULL(task) && OB_NOT_NULL(task->schema_)
+            && is_ai_spec_active(active_col_ids, active_spec_versions, *task->schema_)) {
+          if (OB_FAIL(active_current.push_back(task))) {
+          }
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(current.assign(active_current))) {
+      }
+    }
+  }
+  if (OB_SUCC(ret) && !current.empty()
+      && OB_FAIL(update_ai_results(conn, database_schema, base_schema, rowkey_predicate, current))) {
+  }
+  int64_t published_idx = 0;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+    const ObAIWorkerTaskResult &task = tasks.at(i);
+    const bool published = published_idx < current.count() && current.at(published_idx) == &task;
+    int64_t deleted = 0;
+    ObSqlString cleanup;
+    if (OB_FAIL(cleanup.append("DELETE FROM "))) {
+    } else if (OB_FAIL(append_ai_task_table(cleanup))) {
+    } else if (OB_FAIL(cleanup.append(" WHERE "))) {
+    } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
+    } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
+                                          task.column_id_, lease_hex))) {
+    } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
+      LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
+    } else if (published) {
+      ++published_idx;
+      if (deleted != 1) {
+        ret = OB_EAGAIN;
+      }
+    }
   }
   return ret;
 }
@@ -829,225 +1289,344 @@ int writeback_ai_task_group(observer::ObInnerSQLConnection &conn,
                             const ObString &rowkey_predicate,
                             const ObString &request_hex,
                             const char *lease_hex,
-                            const ObIArray<ObAIWorkerTaskResult> &tasks)
+                            const ObIArray<ObAIWorkerTaskResult> &tasks,
+                            bool *rollback_failed = NULL)
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(conn.start_transaction())) {
     LOG_WARN("failed to start AI writeback transaction", K(ret));
   } else {
-    ObSEArray<const ObAIWorkerTaskResult *, 4> current;
-    for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
-      const ObAIWorkerTaskResult &task = tasks.at(i);
-      bool active = false;
-      if (!task.stale_ && OB_FAIL(lock_ai_definition(conn, *task.schema_, active))) {
-        LOG_WARN("failed to lock AI definition", K(ret), K(task.column_id_));
-      } else if (active && OB_FAIL(current.push_back(&task))) {
-      }
-    }
-    conn.get_session().set_table_name_hidden(false);
-    if (OB_SUCC(ret) && !current.empty()
-        && OB_FAIL(select_current_ai_tasks(conn, database_schema, base_schema, rowkey_predicate,
-                                           request_hex, current))) {
-      LOG_WARN("failed to verify AI request on the base row", K(ret), K(table_id));
-    } else if (OB_SUCC(ret) && !current.empty()
-               && OB_FAIL(update_ai_results(conn, database_schema, base_schema, rowkey_predicate, current))) {
-    }
-    int64_t published_idx = 0;
-    for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
-      const ObAIWorkerTaskResult &task = tasks.at(i);
-      const bool published = published_idx < current.count() && current.at(published_idx) == &task;
-      int64_t deleted = 0;
-      ObSqlString cleanup;
-      if (OB_FAIL(cleanup.append("DELETE FROM "))) {
-      } else if (OB_FAIL(append_ai_task_table(cleanup))) {
-      } else if (OB_FAIL(cleanup.append(" WHERE "))) {
-      } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
-      } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
-                                            task.column_id_, lease_hex))) {
-      } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
-        LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
-      } else if (published) {
-        ++published_idx;
-        if (deleted != 1) {
-          ret = OB_EAGAIN;
-        }
-      }
-    }
-    ret = finish_ai_worker_transaction(conn, ret);
+    bool specs_verified = false;
+    ObSEArray<uint64_t, 8> active_col_ids;
+    ObSEArray<int64_t, 8> active_spec_versions;
+    ret = writeback_ai_task_group_in_tx(conn, database_schema, base_schema, table_id,
+                                        rowkey_predicate, request_hex, lease_hex, tasks,
+                                        specs_verified, active_col_ids, active_spec_versions);
+    ret = finish_ai_worker_transaction(conn, ret, rollback_failed);
   }
   return ret;
 }
 
-int process_one_ai_task(bool &did_work,
-                        int64_t &next_wait_us)
+int writeback_ai_task_chunk(observer::ObInnerSQLConnection &conn,
+                            const schema::ObDatabaseSchema &database_schema,
+                            const schema::ObTableSchema &base_schema,
+                            const uint64_t table_id,
+                            const char *lease_hex,
+                            const ObIArray<ObAIWorkerTaskGroup *> &chunk,
+                            bool &rollback_failed)
+{
+  int ret = OB_SUCCESS;
+  rollback_failed = false;
+  if (chunk.empty()) {
+    return OB_SUCCESS;
+  } else if (OB_FAIL(conn.start_transaction())) {
+    LOG_WARN("failed to start AI chunk writeback transaction", K(ret));
+  } else {
+    bool specs_verified = false;
+    ObSEArray<uint64_t, 8> active_col_ids;
+    ObSEArray<int64_t, 8> active_spec_versions;
+    for (int64_t i = 0; OB_SUCC(ret) && i < chunk.count(); ++i) {
+      const ObAIWorkerTaskGroup &grp = *chunk.at(i);
+      ret = writeback_ai_task_group_in_tx(conn, database_schema, base_schema, table_id,
+                                          grp.rowkey_predicate_, grp.request_hex_,
+                                          lease_hex, grp.tasks_,
+                                          specs_verified, active_col_ids, active_spec_versions);
+    }
+    ret = finish_ai_worker_transaction(conn, ret, &rollback_failed);
+  }
+  return ret;
+}
+
+int writeback_single_group_with_retry(observer::ObInnerSQLConnection &conn,
+                                      const schema::ObDatabaseSchema &database_schema,
+                                      const schema::ObTableSchema &base_schema,
+                                      const uint64_t table_id,
+                                      const char *lease_hex,
+                                      ObAIWorkerTaskGroup &grp,
+                                      bool &conn_dirty)
+{
+  int ret = OB_SUCCESS;
+  int writeback_ret = OB_SUCCESS;
+  bool rollback_failed = false;
+  conn_dirty = false;
+  for (int64_t attempt = 0; attempt <= AI_WORKER_LOCAL_CONFLICT_RETRIES; ++attempt) {
+    writeback_ret = writeback_ai_task_group(
+        conn, database_schema, base_schema, table_id,
+        grp.rowkey_predicate_, grp.request_hex_, lease_hex, grp.tasks_, &rollback_failed);
+    if (rollback_failed || conn.get_session().get_in_transaction()
+        || OB_SUCCESS == writeback_ret || OB_EAGAIN == writeback_ret
+        || !is_transient_writeback_conflict(writeback_ret)) {
+      break;
+    }
+    if (attempt < AI_WORKER_LOCAL_CONFLICT_RETRIES) {
+      const int64_t backoff_ms = 5 + attempt * 5 + (rand() % 5);
+      ob_usleep(backoff_ms * 1000);
+    }
+  }
+  if (rollback_failed || conn.get_session().get_in_transaction()) {
+    conn_dirty = true;
+    ret = OB_SUCCESS != writeback_ret ? writeback_ret : OB_ERR_UNEXPECTED;
+  } else if (OB_SUCCESS == writeback_ret) {
+  } else if (OB_EAGAIN == writeback_ret) {
+    LOG_DEBUG("AI task group lease changed during writeback", K(writeback_ret), K(table_id));
+  } else if (is_transient_writeback_conflict(writeback_ret)) {
+    // Transient DB lock/conflict: reschedule without discarding to FAILED state.
+    if (OB_FAIL(change_ai_task_group_state(
+            conn, table_id, grp.request_hex_, lease_hex,
+            writeback_ret, 0, false))) {
+      LOG_WARN("failed to reschedule conflicted AI writeback", K(ret), K(writeback_ret));
+    }
+  } else {
+    bool retry_writeback = false;
+    int64_t max_retry_count = 0;
+    for (int64_t i = 0; i < grp.tasks_.count(); ++i) {
+      max_retry_count = std::max(max_retry_count, grp.tasks_.at(i).retry_count_);
+      retry_writeback = retry_writeback || (!grp.tasks_.at(i).stale_
+          && OB_NOT_NULL(grp.tasks_.at(i).schema_)
+          && grp.tasks_.at(i).retry_count_ < grp.tasks_.at(i).schema_->get_max_retries());
+    }
+    if (retry_writeback) {
+      if (OB_FAIL(change_ai_task_group_state(
+              conn, table_id, grp.request_hex_, lease_hex,
+              writeback_ret, max_retry_count, false))) {
+        LOG_WARN("failed to reschedule AI writeback", K(ret), K(writeback_ret));
+      }
+    } else {
+      for (int64_t i = 0; i < grp.tasks_.count(); ++i) {
+        grp.tasks_.at(i).eval_ret_ = writeback_ret;
+        grp.tasks_.at(i).is_null_ = true;
+        grp.tasks_.at(i).result_hex_.reset();
+      }
+      const int fail_wb_ret = writeback_ai_task_group(
+          conn, database_schema, base_schema, table_id,
+          grp.rowkey_predicate_, grp.request_hex_, lease_hex, grp.tasks_, &rollback_failed);
+      if (rollback_failed || conn.get_session().get_in_transaction()) {
+        conn_dirty = true;
+        ret = OB_SUCCESS != fail_wb_ret ? fail_wb_ret : OB_ERR_UNEXPECTED;
+        LOG_WARN("failed to rollback while persisting terminal AI writeback failure",
+                 K(ret), K(writeback_ret));
+      } else if (OB_EAGAIN == fail_wb_ret) {
+        LOG_DEBUG("AI task group lease changed while persisting terminal failure",
+                  K(fail_wb_ret), K(table_id));
+      } else if (OB_SUCCESS != fail_wb_ret) {
+        ret = fail_wb_ret;
+        LOG_WARN("failed to persist terminal AI writeback failure", K(ret), K(writeback_ret));
+      }
+    }
+  }
+  return ret;
+}
+
+int process_ai_task_batch(observer::ObInnerSQLConnection &conn,
+                          lib::ObMutex &claim_mutex,
+                          bool &did_work,
+                          int64_t &next_wait_us)
 {
   int ret = OB_SUCCESS;
   schema::ObSchemaGetterGuard schema_guard;
   ObArenaAllocator allocator("AIColumnWorker");
-  sqlclient::ObISQLConnectionGuard conn_guard;
-  observer::ObInnerSQLConnection *conn = NULL;
   const schema::ObTableSchema *base_schema = NULL;
   const schema::ObDatabaseSchema *database_schema = NULL;
-  ObSqlString rowkey_predicate;
-  ObString request_hex;
   uint64_t table_id = OB_INVALID_ID;
-  bool found = false;
+  ObSEArray<ObString, 64> claimed_requests;
+  ObAIWorkerTaskGroupList groups;
   bool claimed = false;
   bool stale = false;
   char lease_hex[33] = {'\0'};
-  ObSEArray<ObAIWorkerTaskResult, 4> tasks;
   did_work = false;
   next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
-  if (OB_FAIL(observer::ObInnerSQLConnection::
-          create_connection_with_owned_session(false, 0, conn_guard))) {
-    LOG_WARN("failed to create AI worker SQL connection", K(ret));
-  } else if (OB_ISNULL(conn = static_cast<observer::ObInnerSQLConnection *>(
-                                  conn_guard.get_ptr()))) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("AI worker SQL connection is null", K(ret));
-  } else {
-    conn->get_session().set_ai_column_internal_dml(true);
-    // A temporarily unreadable task tablet must not monopolize a worker.
-    conn->set_user_timeout(AI_WORKER_METADATA_QUERY_TIMEOUT_US);
+
+  {
+    lib::ObMutexGuard claim_guard(claim_mutex);
+    if (OB_FAIL(claim_ai_task_batch(conn, allocator, table_id, claimed_requests,
+                                    lease_hex, claimed, next_wait_us))) {
+      LOG_WARN("failed to claim AI task batch", K(ret));
+    }
   }
 
-  if (OB_SUCC(ret)
-      && OB_FAIL(find_ai_task_candidate(
-             *conn, allocator, found, table_id, rowkey_predicate,
-             request_hex, next_wait_us))) {
-    LOG_WARN("failed to find centralized AI task candidate", K(ret));
-  } else if (OB_SUCC(ret)) {
-    // Model calls and transactional writeback use the configured internal-SQL
-    // timeout; only the non-blocking task-table probe is kept short.
-    conn->set_user_timeout(0);
+  if (OB_FAIL(ret) || !claimed) {
+    return ret;
   }
 
-  if (OB_SUCC(ret) && found
-      && OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
-    LOG_WARN("failed to get schema for AI task candidate", K(ret));
-  } else if (OB_SUCC(ret) && found
-      && OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
+  did_work = true;
+  if (OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
+    LOG_WARN("failed to get schema for AI task batch", K(ret));
+  } else if (OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
     LOG_WARN("failed to load AI task base table", K(ret), K(table_id));
-  } else if (OB_SUCC(ret) && found && OB_ISNULL(base_schema)) {
+  } else if (OB_ISNULL(base_schema)
+             || !base_schema->is_user_table()
+             || base_schema->is_index_table()
+             || base_schema->get_ai_column_schema_count() <= 0) {
     stale = true;
-  } else if (OB_SUCC(ret) && found
-             && (!base_schema->is_user_table()
-                 || base_schema->is_index_table()
-                 || base_schema->get_ai_column_schema_count() <= 0)) {
-    stale = true;
-  } else if (OB_SUCC(ret) && found
-             && OB_FAIL(schema_guard.get_database_schema(
-                    base_schema->get_database_id(), database_schema))) {
+  } else if (OB_FAIL(schema_guard.get_database_schema(
+                 base_schema->get_database_id(), database_schema))) {
     LOG_WARN("failed to load AI task database", K(ret), K(table_id));
-  } else if (OB_SUCC(ret) && found && OB_ISNULL(database_schema)) {
+  } else if (OB_ISNULL(database_schema)) {
     stale = true;
-  } else if (OB_SUCC(ret) && found
-             && OB_FAIL(conn->get_session().set_default_database(
-                    database_schema->get_database_name_str()))) {
+  } else if (OB_FAIL(conn.get_session().set_default_database(
+                 database_schema->get_database_name_str()))) {
     LOG_WARN("failed to set AI worker database", K(ret), K(table_id));
   }
 
-  if (OB_SUCC(ret) && found
-             && OB_FAIL(generate_ai_lease_id(lease_hex))) {
-    LOG_WARN("failed to generate AI task lease", K(ret));
-  } else if (OB_SUCC(ret) && found
-             && OB_FAIL(claim_ai_task_group(
-                    *conn, table_id, request_hex, lease_hex, claimed))) {
-    LOG_WARN("failed to claim AI task group", K(ret), K(table_id));
-  }
-  if (OB_SUCC(ret) && claimed && !stale) {
-    did_work = true;
-    LOG_INFO("AI worker claimed task group",
-             K(table_id), K(request_hex), K(lease_hex));
-    if (OB_FAIL(fetch_claimed_ai_tasks(
-            *conn, *base_schema, table_id, request_hex, lease_hex,
-            tasks, stale))) {
-      LOG_WARN("failed to fetch claimed AI task group", K(ret));
+  if (OB_SUCC(ret) && stale) {
+    if (OB_FAIL(delete_claimed_ai_task_batch(conn, table_id, claimed_requests, lease_hex))) {
+      LOG_WARN("failed to remove stale AI task batch", K(ret), K(table_id));
     }
-  } else if (OB_SUCC(ret) && claimed) {
-    did_work = true;
+    return ret;
   }
 
-  if (OB_SUCC(ret) && claimed && stale) {
-    if (OB_FAIL(change_ai_task_group_state(
-            *conn, table_id, request_hex, lease_hex,
-            OB_SCHEMA_ERROR, 0, true))) {
-      LOG_WARN("failed to remove stale AI task group", K(ret));
+  if (OB_SUCC(ret)
+      && OB_FAIL(fetch_claimed_ai_task_groups(conn, allocator, *base_schema, table_id,
+                                              claimed_requests, lease_hex, groups))) {
+    LOG_WARN("failed to fetch claimed AI task groups", K(ret), K(table_id));
+  } else if (OB_SUCC(ret) && groups.empty()) {
+    return ret;
+  }
+
+  // Group non-stale tasks by column_id so each column evaluates all claimed rows
+  // in one vectorized SQL query (invoking ObExprAIEmbed::eval_ai_embed_batch).
+  if (OB_SUCC(ret)) {
+    ObSEArray<uint64_t, 8> distinct_cols;
+    for (int64_t g = 0; OB_SUCC(ret) && g < groups.count(); ++g) {
+      const ObAIWorkerTaskGroup &grp = *groups.at(g);
+      for (int64_t t = 0; OB_SUCC(ret) && t < grp.tasks_.count(); ++t) {
+        const ObAIWorkerTaskResult &task = grp.tasks_.at(t);
+        if (task.stale_ || OB_ISNULL(task.schema_)) {
+          continue;
+        }
+        bool seen = false;
+        for (int64_t c = 0; c < distinct_cols.count(); ++c) {
+          if (distinct_cols.at(c) == task.column_id_) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && OB_FAIL(distinct_cols.push_back(task.column_id_))) {
+        }
+      }
     }
-  } else if (OB_SUCC(ret) && claimed) {
+
     int64_t total_result_hex_bytes = 0;
-    for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
-      if (tasks.at(i).stale_) {
+    for (int64_t c = 0; OB_SUCC(ret) && c < distinct_cols.count(); ++c) {
+      const uint64_t col_id = distinct_cols.at(c);
+      const schema::ObAIColumnSchema *col_schema = base_schema->get_ai_column_schema(col_id);
+      ObSEArray<ObAIWorkerTaskRef, 64> refs;
+      for (int64_t g = 0; OB_SUCC(ret) && g < groups.count(); ++g) {
+        const ObAIWorkerTaskGroup &grp = *groups.at(g);
+        for (int64_t t = 0; OB_SUCC(ret) && t < grp.tasks_.count(); ++t) {
+          const ObAIWorkerTaskResult &task = grp.tasks_.at(t);
+          if (!task.stale_ && OB_NOT_NULL(task.schema_) && task.column_id_ == col_id) {
+            if (OB_FAIL(refs.push_back(ObAIWorkerTaskRef(g, t)))) {
+            }
+          }
+        }
+      }
+      if (OB_FAIL(ret) || refs.empty() || OB_ISNULL(col_schema)) {
         continue;
       }
-      const int eval_ret = evaluate_ai_task(
-          *conn, allocator, *database_schema, *base_schema,
-          rowkey_predicate.string(), request_hex,
-          total_result_hex_bytes, tasks.at(i), tasks.at(i).stale_);
-      tasks.at(i).eval_ret_ = eval_ret;
-      if (OB_SUCCESS != eval_ret) {
-        LOG_WARN("AI task evaluation failed", K(eval_ret),
-                 K(tasks.at(i).schema_->get_table_id()),
-                 K(tasks.at(i).schema_->get_column_id()),
-                 K(tasks.at(i).retry_count_));
+      bool batch_evaluated = false;
+      if (refs.count() > 1) {
+        const int batch_ret = evaluate_ai_tasks_batch(
+            conn, allocator, *database_schema, *base_schema, *col_schema,
+            groups, refs, total_result_hex_bytes);
+        if (OB_SUCCESS == batch_ret) {
+          batch_evaluated = true;
+        } else {
+          LOG_WARN("batched AI task evaluation failed; falling back to per-row evaluation",
+                   K(batch_ret), K(table_id), K(col_id), "batch_rows", refs.count());
+        }
+      }
+      if (!batch_evaluated) {
+        for (int64_t r = 0; r < refs.count(); ++r) {
+          ObAIWorkerTaskGroup &grp = *groups.at(refs.at(r).group_idx_);
+          ObAIWorkerTaskResult &task = grp.tasks_.at(refs.at(r).task_idx_);
+          const int eval_ret = evaluate_ai_task(
+              conn, allocator, *database_schema, *base_schema,
+              grp.rowkey_predicate_, grp.request_hex_,
+              total_result_hex_bytes, task, task.stale_);
+          task.eval_ret_ = eval_ret;
+          if (OB_SUCCESS != eval_ret) {
+            LOG_WARN("AI task evaluation failed", K(eval_ret),
+                     K(task.schema_->get_table_id()),
+                     K(task.schema_->get_column_id()),
+                     K(task.retry_count_));
+          }
+        }
       }
     }
-    if (OB_SUCC(ret)) {
+  }
+
+  if (OB_SUCC(ret)) {
+    ObSEArray<ObAIWorkerTaskGroup *, 64> ready_groups;
+    for (int64_t g = 0; OB_SUCC(ret) && g < groups.count(); ++g) {
+      ObAIWorkerTaskGroup &grp = *groups.at(g);
       bool need_retry = false;
       int first_error = OB_SUCCESS;
       int64_t max_retry_count = 0;
-      for (int64_t i = 0; i < tasks.count(); ++i) {
-        max_retry_count = std::max(max_retry_count, tasks.at(i).retry_count_);
-        if (OB_SUCCESS != tasks.at(i).eval_ret_) {
+      for (int64_t t = 0; t < grp.tasks_.count(); ++t) {
+        const ObAIWorkerTaskResult &task = grp.tasks_.at(t);
+        max_retry_count = std::max(max_retry_count, task.retry_count_);
+        if (!task.stale_ && OB_SUCCESS != task.eval_ret_) {
           if (OB_SUCCESS == first_error) {
-            first_error = tasks.at(i).eval_ret_;
+            first_error = task.eval_ret_;
           }
-          if (tasks.at(i).retry_count_
-              < tasks.at(i).schema_->get_max_retries()) {
+          if (OB_NOT_NULL(task.schema_) && task.retry_count_ < task.schema_->get_max_retries()) {
             need_retry = true;
           }
         }
       }
       if (need_retry) {
-        if (OB_FAIL(change_ai_task_group_state(
-                *conn, table_id, request_hex, lease_hex,
-                first_error, max_retry_count, false))) {
-          LOG_WARN("failed to reschedule AI task group", K(ret));
-        }
-      } else {
-        const int writeback_ret = writeback_ai_task_group(
-            *conn, *database_schema, *base_schema, table_id,
-            rowkey_predicate.string(), request_hex, lease_hex, tasks);
-        if (OB_SUCCESS == writeback_ret) {
-          // Complete: all affected AI values became visible in one transaction.
-        } else if (OB_EAGAIN == writeback_ret) {
-          LOG_INFO("AI task group lease changed during writeback",
-                   K(writeback_ret), K(table_id));
-        } else {
-          bool retry_writeback = false;
-          for (int64_t i = 0; i < tasks.count(); ++i) {
-            retry_writeback = retry_writeback || (!tasks.at(i).stale_
-                && tasks.at(i).retry_count_ < tasks.at(i).schema_->get_max_retries());
+        const int resched_ret = change_ai_task_group_state(
+            conn, table_id, grp.request_hex_, lease_hex,
+            first_error, max_retry_count, false);
+        if (OB_SUCCESS != resched_ret) {
+          LOG_WARN("failed to reschedule AI task group", K(resched_ret), K(table_id));
+          if (conn.get_session().get_in_transaction()) {
+            ret = resched_ret;
+            break;
           }
-          if (retry_writeback) {
-            if (OB_FAIL(change_ai_task_group_state(
-                    *conn, table_id, request_hex, lease_hex,
-                    writeback_ret, max_retry_count, false))) {
-              LOG_WARN("failed to reschedule AI writeback", K(ret),
-                       K(writeback_ret));
-            }
-          } else {
-            for (int64_t i = 0; i < tasks.count(); ++i) {
-              tasks.at(i).eval_ret_ = writeback_ret;
-              tasks.at(i).result_hex_.reset();
-            }
-            if (OB_FAIL(writeback_ai_task_group(
-                    *conn, *database_schema, *base_schema, table_id,
-                    rowkey_predicate.string(), request_hex,
-                    lease_hex, tasks))) {
-              LOG_WARN("failed to persist terminal AI writeback failure",
-                       K(ret), K(writeback_ret));
-            }
+        }
+      } else if (OB_FAIL(ready_groups.push_back(&grp))) {
+      }
+    }
+
+    for (int64_t start = 0; OB_SUCC(ret) && start < ready_groups.count();
+         start += AI_WORKER_WRITEBACK_CHUNK) {
+      const int64_t end = std::min<int64_t>(start + AI_WORKER_WRITEBACK_CHUNK, ready_groups.count());
+      const int64_t count = end - start;
+      if (count > 1) {
+        ObSEArray<ObAIWorkerTaskGroup *, 16> chunk;
+        for (int64_t i = start; OB_SUCC(ret) && i < end; ++i) {
+          if (OB_FAIL(chunk.push_back(ready_groups.at(i)))) {
+          }
+        }
+        if (OB_SUCC(ret)) {
+          bool chunk_rollback_failed = false;
+          const int chunk_ret = writeback_ai_task_chunk(
+              conn, *database_schema, *base_schema, table_id, lease_hex, chunk, chunk_rollback_failed);
+          if (OB_SUCCESS == chunk_ret) {
+            continue;
+          }
+          if (chunk_rollback_failed || conn.get_session().get_in_transaction()) {
+            ret = chunk_ret;
+            LOG_WARN("AI chunk writeback left session dirty; aborting batch",
+                     K(chunk_ret), K(chunk_rollback_failed), K(table_id));
+            break;
+          }
+          LOG_DEBUG("AI chunk writeback fell back to per-group writeback",
+                    K(chunk_ret), K(table_id), K(count));
+        }
+      }
+      for (int64_t i = start; OB_SUCC(ret) && i < end; ++i) {
+        bool grp_conn_dirty = false;
+        const int grp_ret = writeback_single_group_with_retry(
+            conn, *database_schema, *base_schema, table_id,
+            lease_hex, *ready_groups.at(i), grp_conn_dirty);
+        if (OB_SUCCESS != grp_ret) {
+          LOG_WARN("AI single-group writeback failed", K(grp_ret), K(grp_conn_dirty), K(table_id));
+          if (grp_conn_dirty || conn.get_session().get_in_transaction()) {
+            ret = grp_ret;
+            break;
           }
         }
       }
@@ -1062,7 +1641,9 @@ ObAiService::ObAiService()
   : share::ObThreadPool(),
     is_inited_(false),
     worker_cond_(),
-    wakeup_pending_(false)
+    wakeup_epoch_(0),
+    claim_mutex_(),
+    startup_reclaimed_(false)
 {
 }
 
@@ -1145,17 +1726,40 @@ void ObAiService::destroy()
 
 void ObAiService::run1()
 {
+  sqlclient::ObISQLConnectionGuard conn_guard;
+  observer::ObInnerSQLConnection *conn = NULL;
   while (!has_set_stop()) {
+    uint64_t observed_epoch = 0;
+    {
+      ObThreadCondGuard guard(worker_cond_);
+      observed_epoch = wakeup_epoch_;
+    }
     bool did_work = false;
     int64_t next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
-    const int ret = process_one_round_(did_work, next_wait_us);
+    int ret = OB_SUCCESS;
+    if (OB_ISNULL(conn)) {
+      if (OB_FAIL(observer::ObInnerSQLConnection::create_connection_with_owned_session(
+              false, 0, conn_guard))) {
+        LOG_WARN("failed to create persistent AI worker SQL connection", K(ret));
+      } else if (OB_ISNULL(conn = static_cast<observer::ObInnerSQLConnection *>(
+                                      conn_guard.get_ptr()))) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        conn->get_session().set_ai_column_internal_dml(true);
+      }
+    }
+    if (OB_SUCC(ret)) {
+      ret = process_one_round_(*conn, did_work, next_wait_us);
+    }
     if (OB_SUCCESS != ret) {
       LOG_WARN("AI worker round failed", K(ret));
-    }
-    if (did_work) {
-      ob_usleep(AI_WORKER_BUSY_US);
-    } else {
-      wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US));
+      conn = NULL;
+      conn_guard.reset();
+      if (!has_set_stop()) {
+        ob_usleep(AI_WORKER_STARTUP_RETRY_US);
+      }
+    } else if (!did_work) {
+      wait_for_work_(std::min(next_wait_us, AI_WORKER_RECOVERY_SCAN_US), observed_epoch);
     }
   }
 }
@@ -1163,29 +1767,52 @@ void ObAiService::run1()
 void ObAiService::wakeup()
 {
   ObThreadCondGuard guard(worker_cond_);
-  wakeup_pending_ = true;
+  ++wakeup_epoch_;
   worker_cond_.broadcast();
 }
 
-void ObAiService::wait_for_work_(const int64_t wait_us)
+void ObAiService::wait_for_work_(const int64_t wait_us, const uint64_t observed_epoch)
 {
   ObThreadCondGuard guard(worker_cond_);
-  if (!wakeup_pending_ && !has_set_stop()) {
+  if (wakeup_epoch_ == observed_epoch && !has_set_stop()) {
     worker_cond_.wait_us(std::max<int64_t>(1, wait_us));
   }
-  wakeup_pending_ = false;
 }
 
-int ObAiService::process_one_round_(bool &did_work, int64_t &next_wait_us)
+int ObAiService::ensure_startup_reclaimed_(observer::ObInnerSQLConnection &conn)
+{
+  int ret = OB_SUCCESS;
+  if (!startup_reclaimed_.load(std::memory_order_acquire)) {
+    lib::ObMutexGuard claim_guard(claim_mutex_);
+    if (!startup_reclaimed_.load(std::memory_order_acquire)) {
+      conn.set_user_timeout(AI_WORKER_METADATA_QUERY_TIMEOUT_US);
+      if (OB_FAIL(reclaim_orphaned_running_tasks(conn))) {
+        LOG_WARN("startup AI task reclaim not ready yet", K(ret));
+      } else {
+        startup_reclaimed_.store(true, std::memory_order_release);
+        wakeup();
+      }
+      conn.set_user_timeout(0);
+    }
+  }
+  return ret;
+}
+
+int ObAiService::process_one_round_(observer::ObInnerSQLConnection &conn,
+                                    bool &did_work,
+                                    int64_t &next_wait_us)
 {
   int ret = OB_SUCCESS;
   did_work = false;
   next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
   if (OB_ISNULL(GCTX.schema_service_)) {
     ret = OB_NOT_INIT;
+    next_wait_us = AI_WORKER_STARTUP_RETRY_US;
     LOG_WARN("schema service is null for AI worker", K(ret));
-  } else if (OB_FAIL(process_one_ai_task(did_work, next_wait_us))) {
-    LOG_WARN("failed to process centralized AI task", K(ret));
+  } else if (OB_FAIL(ensure_startup_reclaimed_(conn))) {
+    next_wait_us = AI_WORKER_STARTUP_RETRY_US;
+  } else if (OB_FAIL(process_ai_task_batch(conn, claim_mutex_, did_work, next_wait_us))) {
+    LOG_WARN("failed to process centralized AI task batch", K(ret));
   }
   return ret;
 }

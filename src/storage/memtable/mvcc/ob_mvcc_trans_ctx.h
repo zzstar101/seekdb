@@ -429,6 +429,7 @@ public:
       is_link_(false),
       not_calc_checksum_(false),
       is_non_unique_local_index_cb_(false),
+      counted_pending_cb_(false),
       seq_no_(),
       column_cnt_(0)
   {}
@@ -442,12 +443,13 @@ public:
       is_link_(cb.is_link_),
       not_calc_checksum_(cb.not_calc_checksum_),
       is_non_unique_local_index_cb_(cb.is_non_unique_local_index_cb_),
+      counted_pending_cb_(false),
       seq_no_(cb.seq_no_),
       column_cnt_(cb.column_cnt_)
   {
     (void)key_.encode(cb.key_.get_rowkey());
   }
-  virtual ~ObMvccRowCallback() {}
+  virtual ~ObMvccRowCallback();
   int link_trans_node();
   void unlink_trans_node();
   void set_is_link() { is_link_ = true; }
@@ -542,6 +544,7 @@ private:
     // this flag is currently only used to skip reset_hash_holder of ObLockWaitMgr,
     // but it is not set correctly in the replay path which will be fixed later.
     bool is_non_unique_local_index_cb_ : 1;
+    bool counted_pending_cb_ : 1;
   };
   transaction::ObTxSEQ seq_no_;
   int64_t column_cnt_;

@@ -439,6 +439,21 @@ private:
   int get_one_relevance(ObIAllocator &allocator, double* &rel_array);
   int add_one_relevance(int64_t vid, double* &rel_array);
   int get_from_vid_rowkey(ObIAllocator &allocator, ObRowkey *&rowkey);
+  int batch_get_rowkeys_from_vid_rowkey(ObIAllocator &allocator,
+                                        const int64_t *vids,
+                                        const int64_t count,
+                                        ObRowkey **out_rowkeys,
+                                        bool &all_resolved);
+  int count_data_filter_matches(ObRowkey *const *rowkeys,
+                                const int64_t count,
+                                const bool is_vectorized,
+                                int64_t &match_cnt);
+  int filter_batch_by_index_back(const int64_t *vids,
+                                 const float *distances,
+                                 ObRowkey *const *rowkeys,
+                                 const int64_t start,
+                                 const int64_t count,
+                                 const bool is_vectorized);
   int get_from_embedded_table(ObIAllocator &allocator, ObString &vector);
   int build_embedded_table_rowkey(ObIAllocator &allocator, const ObRowkey *main_rowkey, const ObRowkey *vid, ObRowkey &embedded_rowkey);
 
@@ -507,8 +522,9 @@ private:
   static constexpr double SPARSE_FIXED_MAGNIFICATION_RATIO = 50.0;
   static constexpr double ITER_CONSIDER_LAST_SEARCH_SELETIVITY = 0.05;
   static const uint64_t MAX_OPTIMIZE_BATCH_COUNT = 16;
-  static const uint64_t MAX_HNSW_BRUTE_FORCE_SIZE = 20000;
-  static const int32_t CHANGE_PATH_WINDOW_SIZE = 30;
+  static const uint64_t MAX_HNSW_BRUTE_FORCE_SIZE = 2000;
+  static const uint64_t MIN_PRE_FILTER_RETRY_CHECK_ROWS = 650;
+  static const int32_t CHANGE_PATH_WINDOW_SIZE = 4;
   static constexpr double DECAY_FACTOR = 0.5;
   static const uint64_t MIN_BQ_REORDER_SIZE_FOR_BRUTE_FORCE = 100;
 

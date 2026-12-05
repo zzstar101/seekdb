@@ -58,6 +58,7 @@ private:
   curl_slist *headers_ = nullptr;
   rust::Box<Collector> collector_;
   std::size_t index_ = 0;
+  bool used_in_multi_ = false;
 };
 
 class Multi final {

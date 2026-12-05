@@ -3765,6 +3765,48 @@ int ObJoinOrder::revise_output_rows_after_creating_path(PathHelper &helper,
       }
     }
 
+    if (OB_SUCC(ret)
+        && ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN == helper.vec_idx_try_path_) {
+      ObSqlSchemaGuard *schema_guard = OPT_CTX.get_sql_schema_guard();
+      for (int64_t i = 0; OB_SUCC(ret) && i < access_paths.count(); ++i) {
+        path = access_paths.at(i);
+        if (OB_ISNULL(path)
+            || !path->vec_idx_info_.inited_
+            || ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN
+                   != path->vec_idx_info_.vec_extra_info_.vec_idx_type_) {
+          continue;
+        }
+        ObVecIdxExtraInfo &vc_info = path->vec_idx_info_.vec_extra_info_;
+        const double table_rows =
+            OB_NOT_NULL(path->get_cost_table_scan_info().table_meta_info_)
+                ? path->get_cost_table_scan_info().table_meta_info_->table_row_count_
+                : table_meta_info_.table_row_count_;
+        if (table_rows > 0.0) {
+          bool is_ipivf = false;
+          if (OB_NOT_NULL(schema_guard) && !path->vec_idx_info_.vec_index_ids_.empty()) {
+            const ObTableSchema *vec_index_schema = nullptr;
+            if (OB_SUCC(schema_guard->get_table_schema(
+                    path->vec_idx_info_.vec_index_ids_.at(0), vec_index_schema))
+                && OB_NOT_NULL(vec_index_schema)) {
+              is_ipivf = ObVectorIndexUtil::is_sindi_index(vec_index_schema);
+            } else {
+              ret = OB_SUCCESS;
+            }
+          }
+          const double revised_sel =
+              ObOptSelectivity::revise_between_0_1(output_rows_ / table_rows);
+          vc_info.set_row_count(static_cast<int64_t>(std::ceil(table_rows)));
+          vc_info.set_selectivity(revised_sel);
+          vc_info.adaptive_try_path_ = ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN;
+          if (OB_FAIL(ObVectorIndexUtil::set_adaptive_try_path(
+                  vc_info,
+                  path->get_index_table_id() == path->get_ref_table_id(),
+                  is_ipivf))) {
+          }
+        }
+      }
+    }
+
     if (OB_FAIL(ret)) {
     } else if (OB_ISNULL(get_plan()) || OB_ISNULL(get_plan()->get_stmt())) {
       ret = OB_ERR_UNEXPECTED;

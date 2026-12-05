@@ -174,9 +174,13 @@ public:
     logging_blocked_start_time_(0),
     write_ref_cnt_(0),
     freeze_state_(TabletMemtableFreezeState::INVALID),
-    memtable_mgr_handle_()
+    memtable_mgr_handle_(),
+    pending_cb_cnt_(0),
+    max_commit_version_(),
+    commit_seq_(0)
   {
     max_end_scn_.set_min();
+    max_commit_version_.set_min();
     rec_scn_.set_max();
     freeze_scn_.set_max();
   }
@@ -206,6 +210,9 @@ public:
     freezer_ = nullptr;
     memtable_mgr_handle_.reset();
     mt_stat_.reset();
+    pending_cb_cnt_ = 0;
+    max_commit_version_.set_min();
+    commit_seq_ = 0;
   }
 
 public:
@@ -235,6 +242,18 @@ public:  // derived from ObIMemtable
   virtual int64_t inc_write_ref() override { return inc_write_ref_(); }
   virtual int64_t dec_write_ref() override { return dec_write_ref_(); }
   virtual int64_t get_write_ref() const override { return ATOMIC_LOAD(&write_ref_cnt_); }
+  void inc_pending_cb_cnt() { ATOMIC_INC(&pending_cb_cnt_); }
+  void dec_pending_cb_cnt() { ATOMIC_DEC(&pending_cb_cnt_); }
+  int64_t get_pending_cb_cnt() const { return ATOMIC_LOAD(&pending_cb_cnt_); }
+  void update_max_commit_version(const share::SCN &scn)
+  {
+    if (scn.is_valid_and_not_min()) {
+      max_commit_version_.inc_update(scn);
+    }
+  }
+  share::SCN get_max_commit_version() const { return max_commit_version_.atomic_get(); }
+  void inc_commit_seq() { ATOMIC_INC(&commit_seq_); }
+  uint64_t get_commit_seq() const { return ATOMIC_LOAD(&commit_seq_); }
 
 public:  // derived from ObFreezeCheckpoint
   ObTabletID get_tablet_id() const { return key_.tablet_id_; }
@@ -429,6 +448,9 @@ private:
   int64_t write_ref_cnt_ CACHE_ALIGNED;
   TabletMemtableFreezeState freeze_state_;
   ObMemtableMgrHandle memtable_mgr_handle_;
+  int64_t pending_cb_cnt_;
+  share::SCN max_commit_version_;
+  uint64_t commit_seq_;
 };
 
 }  // namespace storage

@@ -506,6 +506,15 @@ int ObOptimizer::check_pdml_supported_feature(const ObDelUpdStmt &pdml_stmt,
   } else if (table_infos.count() != 1) {
     is_use_pdml = false;
     ctx_.add_plan_note(PDML_DISABLED_BY_JOINED_TABLES);
+  } else if (!ctx_.is_online_ddl()) {
+    const ObTableSchema *target_table_schema = NULL;
+    if (OB_FAIL(schema_guard->get_table_schema(table_infos.at(0)->ref_table_id_, target_table_schema))) {
+    } else if (OB_NOT_NULL(target_table_schema) && target_table_schema->get_ai_column_schema_count() > 0) {
+      is_use_pdml = false;
+      LOG_TRACE("disable pdml for table with ai columns", K(table_infos.at(0)->ref_table_id_));
+    }
+  }
+  if (OB_FAIL(ret) || !is_use_pdml) {
   } else if (OB_FAIL(check_pdml_insert_up_enabled(pdml_stmt, session, is_use_pdml))) {
   } else if (!is_use_pdml) {
     ctx_.add_plan_note(PDML_DISABLED_BY_INSERT_UP);

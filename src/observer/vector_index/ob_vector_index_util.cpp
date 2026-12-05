@@ -6059,7 +6059,7 @@ int ObVectorIndexUtil::set_vector_index_param(const ObTableSchema *&vec_index_sc
         vec_extra_info.is_hnsw_vec_scan()
         && (! vec_extra_info.is_hnsw_bq_scan() || vec_extra_info.is_hybrid_index())
         &&!stmt->is_contain_vector_origin_distance_calc()) {
-      FLOG_INFO("distance needn't calc", K(ret));
+      LOG_TRACE("distance needn't calc", K(ret));
       vector_expr->add_flag(IS_CUT_CALC_EXPR);
     }
   }
@@ -6081,7 +6081,7 @@ int ObVectorIndexUtil::set_adaptive_try_path(ObVecIdxExtraInfo& vc_info, const b
   } else if (vc_info.adaptive_try_path_ == ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN) {
     if (output_row_count <= ObVecIdxExtraInfo::MAX_HNSW_BRUTE_FORCE_SIZE) {
       vc_info.adaptive_try_path_ = ObVecIdxAdaTryPath::VEC_INDEX_PRE_FILTER;
-    } else if (is_primary_idx) {
+    } else if (is_primary_idx && vc_info.can_use_vec_pri_opt_) {
       vc_info.adaptive_try_path_ = (output_row_count < ObVecIdxExtraInfo::MAX_HNSW_PRE_ROW_CNT_WITH_ROWKEY
                                     && vc_info.selectivity_ <= ObVecIdxExtraInfo::DEFAULT_PRE_RATE_FILTER_WITH_ROWKEY) ?
                                     ObVecIdxAdaTryPath::VEC_INDEX_PRE_FILTER : ObVecIdxAdaTryPath::VEC_INDEX_ITERATIVE_FILTER;

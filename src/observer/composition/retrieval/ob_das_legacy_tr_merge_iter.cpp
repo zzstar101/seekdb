@@ -55,6 +55,7 @@ ObDASLegacyTRMergeIter::ObDASLegacyTRMergeIter()
     flags_(0),
     check_rangekey_inited_(false),
     inv_idx_tablet_switched_(false),
+    skip_total_doc_cnt_rescan_(false),
     is_inited_(false)
 {
 }
@@ -610,13 +611,46 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
     int64_t group_idx = ObNewRange::get_group_idx(group_id);
     ObNewRange inv_idx_scan_range;
     const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
+    const bool can_use_point_get =
+        (OB_NOT_NULL(ir_ctdef_->get_inv_idx_scan_ctdef())
+         && ir_ctdef_->get_inv_idx_scan_ctdef()->table_param_.get_read_info().get_schema_rowkey_count()
+                == INV_IDX_ROWKEY_COL_CNT);
+    common::ObArenaAllocator &ctx_alloc = mem_context_->get_arena_allocator();
+    const common::ObTableID inv_table_id = ir_ctdef_->get_inv_idx_scan_ctdef()->ref_table_id_;
+    const ObObjMeta &search_meta = ir_ctdef_->search_text_->obj_meta_;
+    const ObObjMeta &doc_id_meta = ir_ctdef_->inv_scan_domain_id_col_->obj_meta_;
     for (int64_t i = 0; OB_SUCC(ret) && i < dim_iter_cnt; ++i) {
-      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-        if (OB_FAIL(gen_inv_idx_scan_one_range(query_tokens_[i],
-                                               virtual_rangekeys.at(j).first,
-                                               inv_idx_scan_range))) {
-        } else if (FALSE_IT(inv_idx_scan_range.group_idx_ = group_idx)) {
-        } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
+      if (can_use_point_get) {
+        inv_scan_params_[i]->is_get_ = true;
+        inv_scan_params_[i]->scan_flag_.scan_order_ = ObQueryFlag::KeepOrder;
+      }
+      if (batch_size > 0) {
+        ObObj tmp_token_obj;
+        tmp_token_obj.set_string(ObVarcharType, query_tokens_[i]);
+        tmp_token_obj.set_meta_type(search_meta);
+        ObObj copied_token_obj;
+        void *objs_buf = nullptr;
+        ObObj *objs = nullptr;
+        if (OB_FAIL(ob_write_obj(ctx_alloc, tmp_token_obj, copied_token_obj))) {
+        } else if (OB_ISNULL(objs_buf = ctx_alloc.alloc(
+                       sizeof(ObObj) * INV_IDX_ROWKEY_COL_CNT * batch_size))) {
+          ret = OB_ALLOCATE_MEMORY_FAILED;
+        } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.reserve(batch_size))) {
+        } else {
+          objs = new (objs_buf) ObObj[INV_IDX_ROWKEY_COL_CNT * batch_size];
+          for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
+            ObObj *row_objs = objs + j * INV_IDX_ROWKEY_COL_CNT;
+            row_objs[0] = copied_token_obj;
+            if (OB_FAIL(virtual_rangekeys.at(j).first.get_datum().to_obj(
+                    row_objs[1], doc_id_meta))) {
+            } else {
+              ObRowkey row_key(row_objs, INV_IDX_ROWKEY_COL_CNT);
+              if (OB_FAIL(inv_idx_scan_range.build_range(inv_table_id, row_key))) {
+              } else if (FALSE_IT(inv_idx_scan_range.group_idx_ = group_idx)) {
+              } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
+              }
+            }
+          }
         }
       }
 
@@ -712,7 +746,14 @@ int ObDASLegacyTRMergeIter::do_table_scan()
     } else if (OB_UNLIKELY(!check_rangekey_inited_)) {
       ret = OB_ERR_UNEXPECTED;
     }
+    const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
+    const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
     for (int64_t i = 0; OB_SUCC(ret) && i < children_cnt_; ++i) {
+      if (has_inv_agg && i >= dim_iter_cnt && i < 2 * dim_iter_cnt) {
+        // ObTextRetrievalTokenIter estimates token doc counts via access_service->estimate_row_count()
+        // using inv_agg_params_[i]->key_ranges_; inv_idx_agg_iter_ itself is never read.
+        continue;
+      }
       if (OB_FAIL(children_[i]->do_table_scan())) {
       }
     }
@@ -742,7 +783,15 @@ int ObDASLegacyTRMergeIter::inner_reuse()
   } else if (OB_ISNULL(sparse_retrieval_iter_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (query_tokens_.count() > 0) {
-    if (OB_NOT_NULL(total_doc_cnt_scan_param_)) {
+    const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
+    const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
+    const bool has_total_doc_cnt = (OB_NOT_NULL(total_doc_cnt_scan_param_) && children_cnt_ > 0);
+    const bool need_rescan_total_doc_cnt = has_total_doc_cnt
+        && (inv_idx_tablet_switched_
+            || (total_doc_cnt_scan_param_->tablet_id_.is_valid()
+                && total_doc_cnt_scan_param_->tablet_id_ != total_doc_cnt_tablet_id_));
+    skip_total_doc_cnt_rescan_ = (has_total_doc_cnt && !need_rescan_total_doc_cnt);
+    if (need_rescan_total_doc_cnt) {
       if (OB_FAIL(reuse_das_iter_scan_param(total_doc_cnt_tablet_id_, *total_doc_cnt_scan_param_))) {
       }
     }
@@ -759,6 +808,12 @@ int ObDASLegacyTRMergeIter::inner_reuse()
       }
     }
     for (int64_t i = 0; OB_SUCC(ret) && i < children_cnt_; ++i) {
+      if (has_inv_agg && i >= dim_iter_cnt && i < 2 * dim_iter_cnt) {
+        continue;
+      }
+      if (skip_total_doc_cnt_rescan_ && i == children_cnt_ - 1) {
+        continue;
+      }
       if (OB_FAIL(children_[i]->reuse())) {
       }
     }
@@ -766,6 +821,11 @@ int ObDASLegacyTRMergeIter::inner_reuse()
 
   if (OB_SUCC(ret)) {
     sparse_retrieval_iter_->reuse(inv_idx_tablet_switched_);
+    for (int64_t i = 0; i < inv_agg_params_.count(); ++i) {
+      if (OB_NOT_NULL(inv_agg_params_[i])) {
+        inv_agg_params_[i]->need_switch_param_ = false;
+      }
+    }
     inv_idx_tablet_switched_ = false;
   }
 
@@ -787,7 +847,15 @@ int ObDASLegacyTRMergeIter::rescan()
   } else if (OB_UNLIKELY(!check_rangekey_inited_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
+    const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
+    const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
     for (int64_t i = 0; OB_SUCC(ret) && i < children_cnt_; ++i) {
+      if (has_inv_agg && i >= dim_iter_cnt && i < 2 * dim_iter_cnt) {
+        continue;
+      }
+      if (skip_total_doc_cnt_rescan_ && i == children_cnt_ - 1) {
+        continue;
+      }
       // TODO: update scan param
       if (OB_FAIL(children_[i]->rescan())) {
       }

@@ -6674,8 +6674,12 @@ int ObLogPlan::try_push_limit_into_table_scan(ObLogicalOperator *top,
       }
     } else if (OB_NOT_NULL(table_scan->get_text_retrieval_info().topk_limit_expr_)) {
       is_pushed = true;
+      if (OB_FAIL(table_scan->cap_card_by_domain_topk())) {
+      }
     } else if (OB_NOT_NULL(table_scan->get_vector_index_info().topk_limit_expr_)) {
       is_pushed = true;
+      if (OB_FAIL(table_scan->cap_card_by_domain_topk())) {
+      }
     }
   } else { /*do nothing*/ }
   return ret;
@@ -12733,6 +12737,8 @@ int ObLogPlan::try_push_topn_into_vector_index_scan(ObLogicalOperator *&top,
           && table_scan->get_pushdown_filter_exprs().count() == 0) {
         vc_info.selectivity_ = 1;
       }
+      if (OB_FAIL(table_scan->cap_card_by_domain_topk())) {
+      }
     }
   }
   return ret;
@@ -12778,6 +12784,7 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
     table_scan->get_text_retrieval_info().with_ties_ = (has_multi_sort_keys || is_fetch_with_ties);
     if (OB_FAIL(tmp_sort_keys.push_back(sort_keys.at(0)))) {
     } else if (OB_FAIL(table_scan->set_op_ordering(tmp_sort_keys))) {
+    } else if (OB_FAIL(table_scan->cap_card_by_domain_topk())) {
     }
   }
   return ret;

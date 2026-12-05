@@ -225,7 +225,9 @@ public:
 
   common::ObObjType get_meta_type() const;
   const common::ObObj &get_value() const;
+  const common::ObObj &get_min_val() const { return min_val_; }
   const common::ObObj &get_max_val() const;
+  int64_t get_flags() const { return flags_; }
   void set_value(const common::ObObj &value);
   common::ObObjType get_data_type() const;
   void set_data_type(common::ObObjType type);

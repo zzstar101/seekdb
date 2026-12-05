@@ -406,10 +406,12 @@ TEST(TestFileScanUtils, rejects_changed_file_and_nested_json)
 
   TempFile nested(".jsonl");
   nested.write("{\"nested\":{\"value\":1}}\n");
-  EXPECT_EQ(OB_NOT_SUPPORTED,
+  EXPECT_EQ(OB_SUCCESS,
             ObFileScanUtils::infer_schema(nested.path(), ObFileFormat::AUTO,
                                           columns, rows, canonical_path, format,
                                           file_size, modified_time_ns));
+  ASSERT_EQ(1u, columns.size());
+  EXPECT_EQ(ObFileColumnType::VARCHAR, columns[0].type_);
 }
 
 TEST(TestFileScanUtils, detects_mutation_during_scan_and_directory_fingerprint)

@@ -4225,6 +4225,23 @@ int ObLSTabletService::delete_rows_in_tablet(
       tmp_rows[i].row_flag_.set_flag(ObDmlFlag::DF_UPDATE);
     }
   }
+  ObPluginVectorIndexAdapterGuard delta_adaptor_guard;
+  if (OB_SUCC(ret) && OB_NOT_NULL(run_ctx.dml_param_.table_param_)
+      && OB_UNLIKELY(run_ctx.dml_param_.table_param_->get_data_table().is_vector_delta_buffer())) {
+    ObIVectorIndexRuntime *vec_index_service = ::oceanbase::share::server_service<::oceanbase::storage::ObIVectorIndexRuntime>();
+    ObString vec_idx_param = run_ctx.dml_param_.table_param_->get_data_table().get_vec_index_param();
+    const int64_t vec_dim = run_ctx.dml_param_.table_param_->get_data_table().get_vec_dim();
+    if (OB_NOT_NULL(vec_index_service)
+        && OB_SUCCESS == vec_index_service->acquire_adapter_guard(
+               relative_table.get_tablet_id(),
+               ObIndexType::INDEX_TYPE_VEC_DELTA_BUFFER_LOCAL,
+               delta_adaptor_guard,
+               &vec_idx_param,
+               vec_dim)
+        && OB_NOT_NULL(delta_adaptor_guard.get_adatper())) {
+      delta_adaptor_guard.get_adatper()->inc_delta_dml_seq();
+    }
+  }
   if (OB_SUCC(ret)) {
     ObSEArray<int64_t, 8> update_idx; // update_idx is a dummy param here
     if (OB_FAIL(update_rows_wrap(tablet_handle,
@@ -4236,6 +4253,9 @@ int ObLSTabletService::delete_rows_in_tablet(
                                  rows_info))) {
       if (OB_TRY_LOCK_ROW_CONFLICT != ret && OB_TRANSACTION_SET_VIOLATION != ret) {
       }
+    }
+    if (OB_NOT_NULL(delta_adaptor_guard.get_adatper())) {
+      delta_adaptor_guard.get_adatper()->inc_delta_dml_seq();
     }
   }
   return ret;

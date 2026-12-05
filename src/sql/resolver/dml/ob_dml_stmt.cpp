@@ -105,11 +105,20 @@ int TableItem::deep_copy_file_table_def(const ObFileTableDef &file_def, ObIAlloc
     file_table_def_ = new (file_table_def_) ObFileTableDef();
     if (OB_FAIL(ob_write_string(*allocator, file_def.canonical_path_, file_table_def_->canonical_path_))) {
       LOG_WARN("failed to copy file path", K(ret));
+    } else if (OB_FAIL(ob_write_string(*allocator, file_def.file_pattern_, file_table_def_->file_pattern_))) {
+      LOG_WARN("failed to copy file pattern", K(ret));
     } else if (OB_FAIL(ob_write_string(*allocator, file_def.secure_file_priv_, file_table_def_->secure_file_priv_))) {
       LOG_WARN("failed to copy secure file privilege", K(ret));
+    } else if (OB_FAIL(ob_write_string(*allocator, file_def.nullstr_, file_table_def_->nullstr_))) {
+      LOG_WARN("failed to copy file nullstr", K(ret));
     } else {
       file_table_def_->kind_ = file_def.kind_;
       file_table_def_->format_ = file_def.format_;
+      file_table_def_->csv_delimiter_ = file_def.csv_delimiter_;
+      file_table_def_->csv_quote_ = file_def.csv_quote_;
+      file_table_def_->csv_escape_ = file_def.csv_escape_;
+      file_table_def_->csv_header_ = file_def.csv_header_;
+      file_table_def_->all_varchar_ = file_def.all_varchar_;
       file_table_def_->estimated_rows_ = file_def.estimated_rows_;
       file_table_def_->device_ = file_def.device_;
       file_table_def_->inode_ = file_def.inode_;

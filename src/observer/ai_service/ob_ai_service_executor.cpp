@@ -24,6 +24,8 @@
 #include "share/ob_max_id_fetcher.h"
 #include "observer/ob_inner_sql_connection.h"
 #include "storage/tablelock/ob_lock_inner_connection_util.h"
+#include "lib/lock/ob_tc_rwlock.h"
+#include <atomic>
 
 #define USING_LOG_PREFIX SHARE
 
@@ -36,6 +38,103 @@ namespace share
 {
 
 namespace {
+
+class AiEndpointMetaCache
+{
+public:
+  AiEndpointMetaCache()
+    : lock_(),
+      epoch_(0),
+      alloc_("AiEndptCache"),
+      entries_()
+  {}
+
+  uint64_t get_epoch() const
+  {
+    return epoch_.load(std::memory_order_acquire);
+  }
+
+  void invalidate()
+  {
+    common::TCWLockGuard guard(lock_);
+    epoch_.fetch_add(1, std::memory_order_acq_rel);
+    entries_.reset();
+    alloc_.reset();
+  }
+
+  bool lookup_by_name(const ObString &name,
+                      common::ObIAllocator &out_alloc,
+                      ObAiModelEndpointInfo &out_info,
+                      int &ret)
+  {
+    bool hit = false;
+    common::TCRLockGuard guard(lock_);
+    for (int64_t i = 0; i < entries_.count(); ++i) {
+      if (0 == entries_.at(i).get_name().case_compare(name)) {
+        ret = out_info.deep_copy(out_alloc, entries_.at(i));
+        hit = true;
+        break;
+      }
+    }
+    return hit;
+  }
+
+  bool lookup_by_model_name(const ObString &ai_model_name,
+                            const ObNameCaseMode name_case_mode,
+                            common::ObIAllocator &out_alloc,
+                            ObAiModelEndpointInfo &out_info,
+                            int &ret)
+  {
+    bool hit = false;
+    common::TCRLockGuard guard(lock_);
+    for (int64_t i = 0; i < entries_.count(); ++i) {
+      if (ObCharset::case_mode_equal(name_case_mode,
+                                     entries_.at(i).get_ai_model_name(),
+                                     ai_model_name)) {
+        ret = out_info.deep_copy(out_alloc, entries_.at(i));
+        hit = true;
+        break;
+      }
+    }
+    return hit;
+  }
+
+  void put_if_epoch_matches(const uint64_t observed_epoch,
+                            const ObAiModelEndpointInfo &info)
+  {
+    static constexpr int64_t MAX_CACHED_ENDPOINTS = 128;
+    common::TCWLockGuard guard(lock_);
+    if (epoch_.load(std::memory_order_acquire) != observed_epoch) {
+      return;
+    }
+    for (int64_t i = 0; i < entries_.count(); ++i) {
+      if (0 == entries_.at(i).get_name().case_compare(info.get_name())) {
+        return;
+      }
+    }
+    if (entries_.count() >= MAX_CACHED_ENDPOINTS) {
+      entries_.reset();
+      alloc_.reset();
+    }
+    ObAiModelEndpointInfo copied;
+    if (OB_SUCCESS == copied.deep_copy(alloc_, info)) {
+      (void)entries_.push_back(copied);
+    }
+  }
+
+private:
+  common::TCRWLock lock_;
+  std::atomic<uint64_t> epoch_;
+  common::ObArenaAllocator alloc_;
+  common::ObSEArray<ObAiModelEndpointInfo, 8> entries_;
+};
+
+AiEndpointMetaCache &get_endpoint_meta_cache()
+{
+  static AiEndpointMetaCache cache;
+  return cache;
+}
+
 int local_get_runtime_name_case_mode(ObNameCaseMode &name_case_mode)
 {
   int ret = OB_SUCCESS;
@@ -84,6 +183,7 @@ int ObAiServiceExecutor::create_ai_model_endpoint(common::ObArenaAllocator &allo
   int64_t new_endpoint_version = OB_INVALID_VERSION;
   bool is_exists = false;
   ObAiModelEndpointInfo tmp_endpoint;
+  get_endpoint_meta_cache().invalidate();
   if (OB_FAIL(endpoint.parse_from_json_base(allocator, endpoint_name, create_jbase))) {
   } else if (OB_FAIL(local_check_ai_model_exists(endpoint.get_ai_model_name()))) {
   } else if (OB_FAIL(trans.start(GCTX.sql_proxy_))) {
@@ -119,6 +219,7 @@ int ObAiServiceExecutor::create_ai_model_endpoint(common::ObArenaAllocator &allo
       ret = OB_SUCC(ret) ? tmp_ret : ret;
     }
   }
+  get_endpoint_meta_cache().invalidate();
   return ret;
 }
 
@@ -133,6 +234,7 @@ int ObAiServiceExecutor::alter_ai_model_endpoint(ObArenaAllocator &allocator, co
   
    // AI model names may be case-sensitive, so use the runtime name-case mode.
   int64_t new_endpoint_version = OB_INVALID_VERSION;
+  get_endpoint_meta_cache().invalidate();
   if (OB_ISNULL(GCTX.sql_proxy_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(trans.start(GCTX.sql_proxy_))) {
@@ -170,6 +272,7 @@ int ObAiServiceExecutor::alter_ai_model_endpoint(ObArenaAllocator &allocator, co
       ret = OB_SUCC(ret) ? tmp_ret : ret;
     }
   }
+  get_endpoint_meta_cache().invalidate();
 
   return ret;
 }
@@ -192,6 +295,7 @@ int ObAiServiceExecutor::drop_ai_model_endpoint(const ObString &endpoint_name)
   ObMySQLTransaction trans;
   
   int64_t new_endpoint_version = OB_INVALID_VERSION;
+  get_endpoint_meta_cache().invalidate();
   if (OB_ISNULL(GCTX.sql_proxy_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(trans.start(GCTX.sql_proxy_))) {
@@ -206,16 +310,21 @@ int ObAiServiceExecutor::drop_ai_model_endpoint(const ObString &endpoint_name)
       ret = OB_SUCC(ret) ? tmp_ret : ret;
     }
   }
+  get_endpoint_meta_cache().invalidate();
   return ret;
 }
 
 int ObAiServiceExecutor::read_ai_endpoint(ObArenaAllocator &allocator, const ObString &endpoint_name, ObAiModelEndpointInfo &endpoint_info)
 {
   int ret = OB_SUCCESS;
-  
-  if (OB_ISNULL(GCTX.sql_proxy_)) {
+  AiEndpointMetaCache &cache = get_endpoint_meta_cache();
+  const uint64_t epoch = cache.get_epoch();
+  if (cache.lookup_by_name(endpoint_name, allocator, endpoint_info, ret)) {
+  } else if (OB_ISNULL(GCTX.sql_proxy_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(ObAiServiceProxy::select_ai_endpoint(allocator, *GCTX.sql_proxy_, endpoint_name, endpoint_info))) {
+  } else {
+    cache.put_if_epoch_matches(epoch, endpoint_info);
   }
   return ret;
 }
@@ -223,15 +332,20 @@ int ObAiServiceExecutor::read_ai_endpoint(ObArenaAllocator &allocator, const ObS
 int ObAiServiceExecutor::read_ai_endpoint_by_ai_model_name(ObArenaAllocator &allocator, const ObString &ai_model_name, ObAiModelEndpointInfo &endpoint_info)
 {
   int ret = OB_SUCCESS;
-  
-  
   ObNameCaseMode name_case_mode;
   if (OB_FAIL(local_get_runtime_name_case_mode(name_case_mode))) {
   } else if (OB_NAME_CASE_INVALID >= name_case_mode || OB_NAME_CASE_MAX <= name_case_mode) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_ISNULL(GCTX.sql_proxy_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(ObAiServiceProxy::select_ai_endpoint_by_ai_model_name(allocator, *GCTX.sql_proxy_, ai_model_name, name_case_mode, endpoint_info))) {
+  } else {
+    AiEndpointMetaCache &cache = get_endpoint_meta_cache();
+    const uint64_t epoch = cache.get_epoch();
+    if (cache.lookup_by_model_name(ai_model_name, name_case_mode, allocator, endpoint_info, ret)) {
+    } else if (OB_ISNULL(GCTX.sql_proxy_)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(ObAiServiceProxy::select_ai_endpoint_by_ai_model_name(allocator, *GCTX.sql_proxy_, ai_model_name, name_case_mode, endpoint_info))) {
+    } else {
+      cache.put_if_epoch_matches(epoch, endpoint_info);
+    }
   }
   return ret;
 }

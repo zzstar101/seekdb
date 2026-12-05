@@ -29,14 +29,64 @@ std::int32_t initialize() noexcept
   return result;
 }
 
+namespace {
+
+struct ThreadLocalCurlPool {
+  CURL *handle = nullptr;
+
+  ~ThreadLocalCurlPool()
+  {
+    if (handle != nullptr) {
+      curl_easy_cleanup(handle);
+      handle = nullptr;
+    }
+  }
+
+  CURL *acquire() noexcept
+  {
+    if (handle != nullptr) {
+      CURL *reused = handle;
+      handle = nullptr;
+      curl_easy_reset(reused);
+      return reused;
+    }
+    return curl_easy_init();
+  }
+
+  void release(CURL *h) noexcept
+  {
+    if (h == nullptr) {
+      return;
+    }
+    if (handle == nullptr) {
+      curl_easy_reset(h);
+      handle = h;
+    } else {
+      curl_easy_cleanup(h);
+    }
+  }
+};
+
+ThreadLocalCurlPool &curl_pool() noexcept
+{
+  thread_local ThreadLocalCurlPool pool;
+  return pool;
+}
+
+} // namespace
+
 Easy::Easy(rust::Box<Collector> collector) noexcept
-    : handle_(curl_easy_init()), collector_(std::move(collector))
+    : handle_(curl_pool().acquire()), collector_(std::move(collector))
 {}
 
 Easy::~Easy()
 {
   detach();
-  curl_easy_cleanup(handle_);
+  if (used_in_multi_ || multi_ != nullptr) {
+    curl_easy_cleanup(handle_);
+  } else {
+    curl_pool().release(handle_);
+  }
   curl_slist_free_all(headers_);
 }
 
@@ -209,6 +259,7 @@ std::int32_t Multi::add(Easy &easy, std::size_t index) noexcept
   if (result == CURLM_OK) {
     easy.multi_ = handle_;
     easy.index_ = index;
+    easy.used_in_multi_ = true;
   }
   return result;
 }

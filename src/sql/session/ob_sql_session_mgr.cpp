@@ -16,7 +16,10 @@
 
 #define USING_LOG_PREFIX SQL
 
+#include <atomic>
+#include <mutex>
 #include <new>
+#include <vector>
 
 #include "ob_sql_session_mgr.h"
 #include "rpc/ob_sql_request_operator.h"
@@ -31,6 +34,23 @@ using namespace oceanbase::observer;
 
 namespace
 {
+
+constexpr size_t MAX_POOLED_SQL_SESSIONS = 64;
+std::atomic<bool> g_sql_session_pool_enabled{true};
+std::mutex g_sql_session_pool_mu;
+std::vector<ObSQLSessionInfo *> g_sql_session_pool;
+
+void drain_sql_session_pool()
+{
+  std::vector<ObSQLSessionInfo *> to_delete;
+  {
+    std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
+    to_delete.swap(g_sql_session_pool);
+  }
+  for (ObSQLSessionInfo *sess : to_delete) {
+    delete sess;
+  }
+}
 
 // Query owns session traversal. The data plane consumes only the aggregate
 // snapshot exposed through ObIActiveSnapshotService.
@@ -173,7 +193,19 @@ ObSQLSessionMgr::~ObSQLSessionMgr()
 
 ObSQLSessionInfo *ObSQLSessionMgr::ValueAlloc::alloc_value()
 {
-  ObSQLSessionInfo *session = new (std::nothrow) ObSQLSessionInfo();
+  ObSQLSessionInfo *session = nullptr;
+  if (g_sql_session_pool_enabled.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
+    if (!g_sql_session_pool.empty()) {
+      session = g_sql_session_pool.back();
+      g_sql_session_pool.pop_back();
+    }
+  }
+  if (OB_NOT_NULL(session)) {
+    session->set_acquire_from_pool(true);
+  } else {
+    session = new (std::nothrow) ObSQLSessionInfo();
+  }
   int64_t alloc_total_count = 0;
   if (OB_NOT_NULL(session)) {
     ATOMIC_FAA(&active_count_, 1);
@@ -191,7 +223,29 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
 {
   if (OB_NOT_NULL(session)) {
     int64_t free_total_count = 0;
-    delete session;
+    bool pooled = false;
+    if (g_sql_session_pool_enabled.load(std::memory_order_acquire)
+        && session->is_user_session()
+        && session->can_release_to_pool()
+        && !session->get_is_deserialized()
+        && !session->is_in_transaction()
+        && !session->get_has_temp_table_flag()
+        && !session->has_got_server_conn_res()
+        && !session->has_got_user_conn_res()
+        && session->is_use_inner_allocator()) {
+      session->destroy(false /*skip_sys_var*/);
+      if (OB_ISNULL(session->get_tx_desc()) && session->can_release_to_pool()) {
+        std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
+        if (g_sql_session_pool_enabled.load(std::memory_order_relaxed)
+            && g_sql_session_pool.size() < MAX_POOLED_SQL_SESSIONS) {
+          g_sql_session_pool.push_back(session);
+          pooled = true;
+        }
+      }
+    }
+    if (!pooled) {
+      delete session;
+    }
     ATOMIC_FAA(&active_count_, -1);
     free_total_count = ATOMIC_FAA(&free_total_count_, 1);
     if (free_total_count > 0 && free_total_count % 10000 == 0) {
@@ -203,6 +257,7 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
 int ObSQLSessionMgr::init()
 {
   int ret = OB_SUCCESS;
+  g_sql_session_pool_enabled.store(true, std::memory_order_release);
   if (OB_FAIL(sessinfo_map_.init())) {
   }
   // Start from 1 so first allocated sessid is 2, avoiding collision with
@@ -213,7 +268,9 @@ int ObSQLSessionMgr::init()
 
 void ObSQLSessionMgr::destroy()
 {
+  g_sql_session_pool_enabled.store(false, std::memory_order_release);
   sessinfo_map_.destroy();
+  drain_sql_session_pool();
   ps_cache_ = nullptr;
   connect_resource_manager_ = nullptr;
 }

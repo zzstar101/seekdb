@@ -435,7 +435,15 @@ struct ObVectorIndexMemData
       mem_ctx_(nullptr),
       last_dml_scn_(),
       last_read_scn_(),
-      can_skip_(NOT_INITED) {}
+      can_skip_(NOT_INITED),
+      delta_cache_rwlock_(),
+      delta_dml_seq_(0),
+      delta_cache_seq_(0),
+      delta_cache_tablet_sig_(0),
+      delta_cache_scn_(),
+      delta_cache_valid_(false),
+      delta_cache_insert_bitmap_(nullptr),
+      delta_cache_delete_bitmap_(nullptr) {}
 
 public:
   TO_STRING_KV(K(rb_flag_), K_(is_init), K_(scn), K_(ref_cnt), K(vid_bound_.max_vid_), K(vid_bound_.min_vid_), KP_(index), KPC_(bitmap), KP_(mem_ctx));
@@ -486,6 +494,15 @@ public:
   SCN last_dml_scn_;
   SCN last_read_scn_;
   ObCanSkip3rdAnd4thVecIndex can_skip_;
+  // MVCC-exact quiescent snapshot cache for delta_buf_table bitmaps.
+  TCRWLock delta_cache_rwlock_;
+  uint64_t delta_dml_seq_;
+  uint64_t delta_cache_seq_;
+  uint64_t delta_cache_tablet_sig_;
+  SCN delta_cache_scn_;
+  bool delta_cache_valid_;
+  roaring::api::roaring64_bitmap_t *delta_cache_insert_bitmap_;
+  roaring::api::roaring64_bitmap_t *delta_cache_delete_bitmap_;
 };
 
 struct ObVectorIndexFollowerSyncStatic
@@ -658,6 +675,24 @@ public:
   bool is_pruned_read_index_id();
   void update_can_skip(ObCanSkip3rdAnd4thVecIndex can_skip);
   ObCanSkip3rdAnd4thVecIndex get_can_skip();
+  void inc_delta_dml_seq();
+  uint64_t get_delta_dml_seq() const;
+  bool inspect_delta_tablet_state(bool &is_quiescent,
+                                  SCN &max_commit_scn,
+                                  uint64_t &tablet_sig) const;
+  void capture_delta_cache_pre_scan(SCN query_scn,
+                                    bool &eligible,
+                                    uint64_t &seq_before,
+                                    uint64_t &sig_before,
+                                    SCN &max_commit_before) const;
+  int try_get_cached_delta_bitmap(ObVectorQueryAdaptorResultContext *ctx,
+                                  SCN query_scn,
+                                  bool &cache_hit);
+  void try_populate_delta_bitmap_cache(ObVectorQueryAdaptorResultContext *ctx,
+                                       SCN query_scn,
+                                       uint64_t seq_before,
+                                       uint64_t sig_before,
+                                       SCN max_commit_before);
 
   // VSAG ADD
   int insert_rows(blocksstable::ObDatumRow *rows,

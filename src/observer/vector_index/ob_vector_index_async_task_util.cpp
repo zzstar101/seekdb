@@ -1489,14 +1489,16 @@ int ObVecIndexAsyncTask::optimize_vector_index(ObPluginVectorIndexAdaptor &adapt
   * Therefore, the order of these two locks must not be reversed;
   * otherwise, a deadlock could occur between the query and asynchronous tasks. */
   RWLock::WLockGuard query_lock_guard(old_adapter_->get_query_lock()); // lock for query before end trans
-  RWLock::WLockGuard lock_guard(vec_idx_mgr_->get_adapter_map_lock());
   int tmp_ret = OB_SUCCESS;
   if (trans_start && OB_SUCCESS != (tmp_ret = ObInsertLobColumnHelper::end_trans(tx_desc, OB_SUCCESS != ret, timeout_us))) {
     ret = tmp_ret;
     LOG_WARN("fail to end trans", K(ret));
   }
   if (OB_FAIL(ret)) {
-  } else if (OB_FAIL(vec_idx_mgr_->replace_old_adapter(&adaptor))) {
+  } else {
+    RWLock::WLockGuard lock_guard(vec_idx_mgr_->get_adapter_map_lock());
+    if (OB_FAIL(vec_idx_mgr_->replace_old_adapter(&adaptor))) {
+    }
   }
 
   return ret;
@@ -1963,7 +1965,9 @@ int ObVecIndexAsyncTask::delete_incr_table_data(ObPluginVectorIndexAdaptor &adap
       } else if (OB_FAIL(table_dml_param.convert(delta_table_schema, delta_table_schema->get_schema_version(), delta_dml_column_ids))) {
       } else if (FALSE_IT(dml_param.schema_version_ = delta_table_schema->get_schema_version())) {
       } else if (FALSE_IT(dml_param.table_param_ = &table_dml_param)) {
+      } else if (FALSE_IT(adaptor.inc_delta_dml_seq())) {
       } else if (OB_FAIL(delete_tablet_data(adaptor, adaptor.get_inc_tablet_id(), dml_param, tx_desc, delta_scan_iter, delta_dml_column_ids, adaptor.is_hybrid_index()))) {
+      } else if (FALSE_IT(adaptor.inc_delta_dml_seq())) {
       } else if (OB_FAIL(bitmap_table_dml_param.convert(index_table_schema, index_table_schema->get_schema_version(), index_dml_column_ids))) {
       } else if (FALSE_IT(dml_param.schema_version_ = index_table_schema->get_schema_version())) {
       } else if (FALSE_IT(dml_param.table_param_ = &bitmap_table_dml_param)) {

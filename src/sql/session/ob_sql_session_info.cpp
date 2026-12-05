@@ -296,10 +296,32 @@ void ObSQLSessionInfo::reset(bool skip_sys_var)
     in_definer_named_proc_ = false;
     priv_user_id_ = OB_INVALID_ID;
     prelock_ = false;
+    is_ignore_stmt_ = false;
     ddl_info_.reset();
+    is_table_name_hidden_ = false;
     ai_column_internal_dml_ = false;
     ai_column_backfill_column_id_ = OB_INVALID_ID;
     ai_task_wakeup_pending_ = false;
+    is_load_data_exec_session_ = false;
+    pl_exact_err_msg_.reset();
+    is_varparams_sql_prepare_ = false;
+    conn_res_user_id_ = OB_INVALID_ID;
+    tx_level_temp_table_ = false;
+    audit_filter_name_.reset();
+    {
+      auto reset_login_str = [&](ObString &s) {
+        if (OB_NOT_NULL(s.ptr())) {
+          get_session_allocator().free(s.ptr());
+        }
+        s.reset();
+      };
+      reset_login_str(login_info_.runtime_name_);
+      reset_login_str(login_info_.user_name_);
+      reset_login_str(login_info_.client_ip_);
+      reset_login_str(login_info_.passwd_);
+      reset_login_str(login_info_.db_);
+      reset_login_str(login_info_.scramble_str_);
+    }
     cur_exec_ctx_ = nullptr;
     // Process-lifetime dependencies are construction state, not connection
     // state. COM_RESET_CONNECTION must not silently detach them. These

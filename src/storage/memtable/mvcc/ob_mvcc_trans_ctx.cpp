@@ -1475,6 +1475,14 @@ void ObTransCallbackMgr::trans_start()
   reset();
 }
 
+ObMvccRowCallback::~ObMvccRowCallback()
+{
+  if (counted_pending_cb_ && OB_NOT_NULL(memtable_)) {
+    memtable_->dec_pending_cb_cnt();
+    counted_pending_cb_ = false;
+  }
+}
+
 int ObMvccRowCallback::before_append(const bool is_replay)
 {
   int ret = OB_SUCCESS;
@@ -1482,8 +1490,14 @@ int ObMvccRowCallback::before_append(const bool is_replay)
   if (OB_ISNULL(memtable_)) {
     ret = OB_ERR_UNEXPECTED;
     TRANS_LOG(ERROR, "memtable is NULL", K(ret));
-  } else if (!is_replay) {
-    inc_unsubmitted_cnt_();
+  } else {
+    if (!counted_pending_cb_) {
+      memtable_->inc_pending_cb_cnt();
+      counted_pending_cb_ = true;
+    }
+    if (!is_replay) {
+      inc_unsubmitted_cnt_();
+    }
   }
 
   return ret;
@@ -1553,6 +1567,11 @@ int ObMvccRowCallback::del()
   if (need_submit_log_) {
     storage::ObIMemtable *last_mt = NULL;
     log_submitted(share::SCN(), last_mt);
+  }
+
+  if (counted_pending_cb_ && OB_NOT_NULL(memtable_)) {
+    memtable_->dec_pending_cb_cnt();
+    counted_pending_cb_ = false;
   }
 
   ret = remove();
@@ -1730,6 +1749,10 @@ int ObMvccRowCallback::checkpoint_callback()
 
 void ObMvccRowCallback::after_append_fail(const bool is_replay)
 {
+  if (counted_pending_cb_ && OB_NOT_NULL(memtable_)) {
+    memtable_->dec_pending_cb_cnt();
+    counted_pending_cb_ = false;
+  }
   if (!is_replay) {
     dec_unsubmitted_cnt_();
   }
@@ -1763,6 +1786,10 @@ int ObMvccRowCallback::trans_commit()
         } else if (blocksstable::ObDmlFlag::DF_LOCK == get_dml_flag()) {
           unlink_trans_node();
         } else {
+          if (OB_NOT_NULL(memtable_)) {
+            memtable_->update_max_commit_version(ctx_.get_commit_version());
+            memtable_->inc_commit_seq();
+          }
           const int64_t MAX_TRANS_NODE_CNT = 2 * config::_ob_elr_fast_freeze_threshold();
           if (value_.total_trans_node_cnt_ > MAX_TRANS_NODE_CNT
               && NULL != memtable_
