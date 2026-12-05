@@ -40,6 +40,24 @@ ObTransformTempTable::~ObTransformTempTable()
   }
 }
 
+static int stmt_contains_fts_or_vec_approx(const ObDMLStmt *stmt, bool &found)
+{
+  int ret = OB_SUCCESS;
+  if (found || OB_ISNULL(stmt)) {
+  } else if (stmt->get_match_exprs().count() != 0 || stmt->has_vec_approx()) {
+    found = true;
+  } else {
+    ObSEArray<ObSelectStmt *, 8> child_stmts;
+    if (OB_FAIL(stmt->get_child_stmts(child_stmts))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && !found && i < child_stmts.count(); ++i) {
+      if (OB_FAIL(SMART_CALL(stmt_contains_fts_or_vec_approx(child_stmts.at(i), found)))) {
+      }
+    }
+  }
+  return ret;
+}
+
 int ObTransformTempTable::transform_one_stmt(common::ObIArray<ObParentDMLStmt> &parent_stmts,
                                              ObDMLStmt *&stmt,
                                              bool &trans_happened)
@@ -50,6 +68,7 @@ int ObTransformTempTable::transform_one_stmt(common::ObIArray<ObParentDMLStmt> &
   if (parent_stmts.empty()) {
     is_happened = false;
     void *buf = NULL;
+    bool has_fts_or_vec = false;
     if (OB_UNLIKELY(NULL != trans_param_)) {
       ret = OB_ERR_UNEXPECTED;
     } else if(OB_ISNULL(buf = allocator_.alloc(sizeof(TempTableTransParam)))) {
@@ -59,6 +78,19 @@ int ObTransformTempTable::transform_one_stmt(common::ObIArray<ObParentDMLStmt> &
     }
 
     if (OB_SUCC(ret)) {
+      if (OB_FAIL(stmt_contains_fts_or_vec_approx(stmt, has_fts_or_vec))) {
+      } else if (!has_fts_or_vec) {
+        ObSEArray<TempTableInfo, 8> probe_temp_tables;
+        if (OB_FAIL(stmt->collect_temp_table_infos(probe_temp_tables))) {
+        }
+        for (int64_t i = 0; OB_SUCC(ret) && !has_fts_or_vec && i < probe_temp_tables.count(); ++i) {
+          if (OB_FAIL(stmt_contains_fts_or_vec_approx(probe_temp_tables.at(i).temp_table_query_, has_fts_or_vec))) {
+          }
+        }
+      }
+    }
+
+    if (OB_SUCC(ret) && !has_fts_or_vec) {
       if (OB_FAIL(generate_with_clause(stmt, is_happened))) {
       } else {
         trans_happened |= is_happened;
@@ -71,7 +103,7 @@ int ObTransformTempTable::transform_one_stmt(common::ObIArray<ObParentDMLStmt> &
       if (OB_FAIL(stmt->collect_temp_table_infos(temp_table_infos))) {
       }
     }
-    if (OB_SUCC(ret)) {
+    if (OB_SUCC(ret) && !has_fts_or_vec) {
       if (OB_FAIL(project_pruning(temp_table_infos, is_happened))) {
       } else {
         trans_happened |= is_happened;
@@ -167,8 +199,20 @@ int ObTransformTempTable::try_inline_temp_table(ObDMLStmt *stmt,
       OB_ISNULL(session_info = ctx_->session_info_)) {
     ret = OB_ERR_UNEXPECTED;
   }
+  bool stmt_has_fts_or_vec = false;
+  if (OB_SUCC(ret)) {
+    if (OB_FAIL(stmt_contains_fts_or_vec_approx(stmt, stmt_has_fts_or_vec))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && !stmt_has_fts_or_vec && i < temp_table_info.count(); ++i) {
+      if (OB_FAIL(stmt_contains_fts_or_vec_approx(temp_table_info.at(i).temp_table_query_, stmt_has_fts_or_vec))) {
+      }
+    }
+  }
   for (int64_t i = 0; OB_SUCC(ret) && i < temp_table_info.count(); ++i) {
     TempTableInfo &helper = temp_table_info.at(i);
+    if (stmt_has_fts_or_vec && 1 != helper.table_items_.count()) {
+      continue;
+    }
     bool can_materia = false;
     bool force_materia = false;
     bool force_inline = false;

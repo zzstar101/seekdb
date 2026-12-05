@@ -804,7 +804,9 @@ public:
       hp_infras_mgr_(),
       distinct_aggr_count_(0),
       global_mem_limit_version_(0),
-      amm_periodic_cnt_(0)
+      amm_periodic_cnt_(0),
+      fast_row_number_only_(false),
+      fast_row_num_(0)
   {
   }
   virtual ~ObWindowFunctionOp() {}
@@ -1071,6 +1073,8 @@ private:
   // Only increase, not decrease, used for update_max_available_mem_size_periodically
   // Means the total count of rows which have been added to the each ra datum store
   int64_t amm_periodic_cnt_;
+  bool fast_row_number_only_;
+  int64_t fast_row_num_;
 };
 
 template <typename STORE_ROW_L, typename STORE_ROW_R>

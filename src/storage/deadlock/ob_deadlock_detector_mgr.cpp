@@ -506,6 +506,9 @@ int ObDeadLockDetectorMgr::unregister_key_(const UserBinaryKey &key)
 {
   #define PRINT_WRAPPER KR(ret), K(key)
   int ret = common::OB_SUCCESS;
+  if (0 == detector_map_.count()) {
+    return common::OB_ENTRY_NOT_EXIST;
+  }
   DetectorRefGuard ref_guard;
   if (OB_FAIL(get_detector_(key, ref_guard))) {
     // DETECT_LOG(WARN, "get_detector failed", PRINT_WRAPPER);

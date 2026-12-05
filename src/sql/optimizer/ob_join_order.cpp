@@ -9238,10 +9238,27 @@ int ObJoinOrder::compute_subquery_path_property(const uint64_t table_id,
     int64_t interesting_order_info = OrderingFlag::NOT_MATCH;
     const ObDMLStmt *parent_stmt = get_plan()->get_stmt();
     bool is_inherited_sharding = false;
-    if (OB_FAIL(convert_subplan_scan_order_item(*get_plan(),
-                                                *root,
-                                                table_id,
-                                                path->get_ordering()))) {
+    // Approximate vector index scans order by float32 index distances and can append
+    // across iterative-filter rounds; do not advertise exact SQL double ordering to outer
+    // plans (which would degrade an outer SORT to prefix_pos(1)).
+    bool skip_vec_approx_order = false;
+    {
+      ObLogicalOperator *cur = root;
+      while (OB_NOT_NULL(cur) && cur->get_num_of_child() == 1
+             && log_op_def::LOG_SORT != cur->get_type()
+             && log_op_def::LOG_TABLE_SCAN != cur->get_type()) {
+        cur = cur->get_child(ObLogicalOperator::first_child);
+      }
+      if (OB_NOT_NULL(cur) && log_op_def::LOG_TABLE_SCAN == cur->get_type()
+          && static_cast<ObLogTableScan *>(cur)->is_vec_idx_scan()) {
+        skip_vec_approx_order = true;
+      }
+    }
+    if (!skip_vec_approx_order
+        && OB_FAIL(convert_subplan_scan_order_item(*get_plan(),
+                                                   *root,
+                                                   table_id,
+                                                   path->get_ordering()))) {
     } else if (OB_FAIL(convert_subplan_scan_sharding_info(*get_plan(),
                                                           *root,
                                                           table_id,

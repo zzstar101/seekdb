@@ -231,6 +231,166 @@ int ObExprVectorL2Squared::calc_l2_squared(const ObExpr &expr, ObEvalCtx &ctx, O
   return ObExprVectorDistance::calc_distance(expr, ctx, res_datum, ObVecDisType::EUCLIDEAN_SQUARED);
 }
 
+static int calc_cosine_distance_batch(const ObExpr &expr,
+                                      ObEvalCtx &ctx,
+                                      const ObBitVector &skip,
+                                      const int64_t batch_size)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *arg_l = expr.args_[0];
+  ObExpr *arg_r = expr.args_[1];
+  const bool l_is_batch = arg_l->is_batch_result();
+  const bool r_is_batch = arg_r->is_batch_result();
+  if (!l_is_batch || r_is_batch
+      || !arg_l->obj_meta_.is_collection_sql_type()
+      || !arg_r->obj_meta_.is_collection_sql_type()) {
+    // Fallback to row-by-row for non-standard shapes.
+    ObDatum *results = expr.locate_batch_datums(ctx);
+    ObBitVector &eval_flags = expr.get_evaluated_flags(ctx);
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(
+              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      } else {
+        eval_flags.set(i);
+      }
+    }
+    return ret;
+  }
+
+  ObDatum *results = expr.locate_batch_datums(ctx);
+  ObBitVector &eval_flags = expr.get_evaluated_flags(ctx);
+  bool has_active = false;
+  for (int64_t i = 0; i < batch_size; ++i) {
+    if (!skip.at(i) && !eval_flags.at(i)) {
+      has_active = true;
+      break;
+    }
+  }
+  if (!has_active) {
+    return OB_SUCCESS;
+  }
+  if (OB_FAIL(arg_l->eval_batch(ctx, skip, batch_size))) {
+    return ret;
+  }
+  ObDatum *datums_l = arg_l->locate_batch_datums(ctx);
+
+  // Resolve constant RHS query vector and LHS UDT metadata once per batch.
+  ObEvalCtx::TempAllocGuard const_alloc_g(ctx);
+  common::ObArenaAllocator &const_alloc = const_alloc_g.get_allocator();
+  ObIArrayType *arr_r = nullptr;
+  bool r_is_null = false;
+  ObSubSchemaValue subschema_l;
+  if (OB_FAIL(ObArrayExprUtils::get_type_vector(*arg_r, ctx, const_alloc, arr_r, r_is_null))) {
+    return ret;
+  } else if (r_is_null) {
+    for (int64_t i = 0; i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      results[i].set_null();
+      eval_flags.set(i);
+    }
+    return OB_SUCCESS;
+  } else if (OB_ISNULL(arr_r)) {
+    return OB_ERR_UNEXPECTED;
+  } else if (arr_r->get_array_type()->is_sparse_vector_type()) {
+    // Sparse vector cosine is unsupported; let scalar path return exact error/null semantics.
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(
+              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      } else {
+        eval_flags.set(i);
+      }
+    }
+    return ret;
+  } else if (OB_FAIL(ctx.exec_ctx_.get_sqludt_meta_by_subschema_id(
+                 arg_l->obj_meta_.get_subschema_id(), subschema_l))) {
+    return ret;
+  } else if (subschema_l.type_ >= OB_SUBSCHEMA_MAX_TYPE) {
+    return OB_ERR_UNEXPECTED;
+  }
+
+  const ObSqlCollectionInfo *coll_info_l =
+      reinterpret_cast<const ObSqlCollectionInfo *>(subschema_l.value_);
+  ObCollectionArrayType *arr_type_l =
+      static_cast<ObCollectionArrayType *>(coll_info_l->collection_meta_);
+  if (arr_type_l->is_sparse_vector_type()) {
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(
+              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      } else {
+        eval_flags.set(i);
+      }
+    }
+    return ret;
+  }
+
+  const float *data_r = reinterpret_cast<const float *>(arr_r->get_data());
+  const uint32_t dim_r = arr_r->size();
+  const bool r_has_null = arr_r->contain_null();
+  auto cos_fn = ObExprVectorCosineDistance::DisFunc<float>::distance_funcs[
+      static_cast<int64_t>(ObExprVectorCosineDistance::ObVecDisType::COSINE)];
+  if (OB_ISNULL(cos_fn)) {
+    return OB_NOT_SUPPORTED;
+  }
+
+  ObArenaAllocator row_alloc("VecCosBatch");
+  for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+    if (skip.at(i) || eval_flags.at(i)) {
+      continue;
+    }
+    if (datums_l[i].is_null()) {
+      results[i].set_null();
+      eval_flags.set(i);
+      continue;
+    }
+    row_alloc.reuse();
+    ObString blob_data = datums_l[i].get_string();
+    ObIArrayType *arr_l = nullptr;
+    if (OB_FAIL(ObTextStringHelper::read_real_string_data(
+            ctx.exec_ctx_, &row_alloc, ObLongTextType, CS_TYPE_BINARY, true, blob_data))) {
+    } else if (OB_FAIL(ObArrayTypeObjFactory::construct(row_alloc, *arr_type_l, arr_l, true))) {
+    } else if (OB_FAIL(arr_l->init(blob_data))) {
+    } else if (OB_UNLIKELY(arr_l->size() != dim_r)) {
+      ret = OB_ERR_INVALID_VECTOR_DIM;
+    } else if (arr_l->contain_null() || r_has_null) {
+      ret = OB_ERR_NULL_VALUE;
+    } else {
+      const float *data_l = reinterpret_cast<const float *>(arr_l->get_data());
+      double distance = 0.0;
+      if (OB_FAIL(cos_fn(data_l, data_r, dim_r, distance))) {
+        if (OB_ERR_NULL_VALUE == ret) {
+          results[i].set_null();
+          eval_flags.set(i);
+          ret = OB_SUCCESS;
+        }
+      } else {
+        results[i].set_double(distance);
+        eval_flags.set(i);
+      }
+    }
+  }
+  return ret;
+}
+
 ObExprVectorCosineDistance::ObExprVectorCosineDistance(ObIAllocator &alloc)
     : ObExprVectorDistance(alloc, T_FUN_SYS_COSINE_DISTANCE, N_VECTOR_COS_DISTANCE, 2, NOT_ROW_DIMENSION) {}
 
@@ -239,6 +399,7 @@ int ObExprVectorCosineDistance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExp
 {
     int ret = OB_SUCCESS;  
     rt_expr.eval_func_ = ObExprVectorCosineDistance::calc_cosine_distance;
+    rt_expr.eval_batch_func_ = calc_cosine_distance_batch;
     return ret;
 }
 

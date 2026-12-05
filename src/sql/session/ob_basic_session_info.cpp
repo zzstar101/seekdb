@@ -513,8 +513,10 @@ void ObBasicSessionInfo::reset(bool skip_sys_var)
   enable_mysql_compatible_dates_ = false;
   is_diagnosis_enabled_ = false;
   diagnosis_limit_num_ = 0;
-  log_id_level_map_valid_ = false;
-  log_id_level_map_.reset_level();
+  if (log_id_level_map_valid_) {
+    log_id_level_map_valid_ = false;
+    log_id_level_map_.reset_level();
+  }
   cur_phy_plan_ = NULL;
   plan_id_ = 0;
   last_plan_id_ = 0;
@@ -554,9 +556,18 @@ void ObBasicSessionInfo::reset(bool skip_sys_var)
   last_update_tz_time_ = 0;
   // Finally reset all allocator
   // Otherwise thread_data_.user_name_ such properties will have dangling pointers, which may cause core dump when iterating through the session_mgr's foreach interface.
-  sess_level_name_pool_.reset();
+  // Keep 1-page arena slabs warm across pooled session reuse to avoid repeated 8KB ObMalloc/free.
+  if (skip_sys_var && sess_level_name_pool_.total() <= OB_MALLOC_NORMAL_BLOCK_SIZE) {
+    sess_level_name_pool_.reuse();
+  } else {
+    sess_level_name_pool_.reset();
+  }
   conn_level_name_pool_.reset();
-  inc_sys_var_alloc1_.reset();
+  if (skip_sys_var && inc_sys_var_alloc1_.total() <= OB_MALLOC_NORMAL_BLOCK_SIZE) {
+    inc_sys_var_alloc1_.reuse();
+  } else {
+    inc_sys_var_alloc1_.reset();
+  }
   inc_sys_var_alloc2_.reset();
   current_buf_index_ = 0;
   if (!skip_sys_var) {
@@ -1035,11 +1046,9 @@ int ObBasicSessionInfo::update_query_sensitive_system_variable(ObSchemaGetterGua
     ret = OB_ERR_UNEXPECTED;
   } else if (schema_version > get_global_vars_version()
              && schema_version > OB_CORE_SCHEMA_VERSION) { // system variable schema_version is valid before updating
-    const ObServerRuntimeSchema *runtime_info = NULL;
     bool need_update_version = false;
     const ObSysVariableSchema *sys_variable_schema = NULL;
-    if (OB_FAIL(schema_guard.get_server_runtime_info(runtime_info))) {
-    } else if (OB_FAIL(schema_guard.get_sys_variable_schema( sys_variable_schema))) {
+    if (OB_FAIL(schema_guard.get_sys_variable_schema(sys_variable_schema))) {
       if (OB_RUNTIME_SCHEMA_NOT_READY == ret) {
         // Runtime schema publication may briefly precede its system-variable schema.
         LOG_INFO("runtime system-variable schema is not ready; skip this refresh", K(ret));
@@ -1067,6 +1076,10 @@ int ObBasicSessionInfo::update_query_sensitive_system_variable(ObSchemaGetterGua
         set_global_vars_version(schema_version);
       }
     }
+    last_refresh_schema_version_ = refreshed_schema_version;
+  } else if (schema_version > OB_CORE_SCHEMA_VERSION) {
+    // Global system variables already match schema_version; cache refreshed_schema_version so
+    // subsequent queries on this session skip re-fetching sys_variable_schema.
     last_refresh_schema_version_ = refreshed_schema_version;
   }
   return ret;
@@ -3979,6 +3992,9 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
       }
     }
     release_to_pool_ = OB_SUCC(ret);
+    if (OB_SUCC(ret) && schema_version > OB_CORE_SCHEMA_VERSION) {
+      set_global_vars_version(schema_version);
+    }
     if (OB_SUCC(ret) && !is_deserialized_) {
       const int64_t MAX_SYS_VARS_STR_SIZE = 1024;
       const int64_t str_len = static_cast<int64_t>(cached_snap->sys_var_in_pc_str_.size());
@@ -4035,6 +4051,9 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
     }
   }
   release_to_pool_ = OB_SUCC(ret);
+  if (OB_SUCC(ret) && schema_version > OB_CORE_SCHEMA_VERSION) {
+    set_global_vars_version(schema_version);
+  }
   if (!is_deserialized_) {
     OZ (gen_sys_var_in_pc_str());
     OZ (gen_configs_in_pc_str());

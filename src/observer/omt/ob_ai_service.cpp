@@ -1258,24 +1258,47 @@ int writeback_ai_task_group_in_tx(observer::ObInnerSQLConnection &conn,
   if (OB_SUCC(ret) && !current.empty()
       && OB_FAIL(update_ai_results(conn, database_schema, base_schema, rowkey_predicate, current))) {
   }
-  int64_t published_idx = 0;
-  for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
-    const ObAIWorkerTaskResult &task = tasks.at(i);
-    const bool published = published_idx < current.count() && current.at(published_idx) == &task;
-    int64_t deleted = 0;
-    ObSqlString cleanup;
-    if (OB_FAIL(cleanup.append("DELETE FROM "))) {
-    } else if (OB_FAIL(append_ai_task_table(cleanup))) {
-    } else if (OB_FAIL(cleanup.append(" WHERE "))) {
-    } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
-    } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
-                                          task.column_id_, lease_hex))) {
-    } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
-      LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
-    } else if (published) {
-      ++published_idx;
-      if (deleted != 1) {
+  if (OB_SUCC(ret) && !tasks.empty()) {
+    if (current.count() == tasks.count()) {
+      int64_t deleted = 0;
+      ObSqlString cleanup;
+      if (OB_FAIL(cleanup.append("DELETE FROM "))) {
+      } else if (OB_FAIL(append_ai_task_table(cleanup))) {
+      } else if (OB_FAIL(cleanup.append(" WHERE "))) {
+      } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
+      } else if (OB_FAIL(cleanup.append_fmt(" AND lease_token = X'%s' AND column_id IN (", lease_hex))) {
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+        if (OB_FAIL(cleanup.append_fmt(0 == i ? "%lu" : ", %lu", tasks.at(i).column_id_))) {
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(cleanup.append(")"))) {
+      } else if (OB_SUCC(ret) && OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
+        LOG_WARN("failed to remove leased AI task group", K(ret), K(tasks.count()));
+      } else if (OB_SUCC(ret) && deleted != tasks.count()) {
         ret = OB_EAGAIN;
+      }
+    } else {
+      int64_t published_idx = 0;
+      for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+        const ObAIWorkerTaskResult &task = tasks.at(i);
+        const bool published = published_idx < current.count() && current.at(published_idx) == &task;
+        int64_t deleted = 0;
+        ObSqlString cleanup;
+        if (OB_FAIL(cleanup.append("DELETE FROM "))) {
+        } else if (OB_FAIL(append_ai_task_table(cleanup))) {
+        } else if (OB_FAIL(cleanup.append(" WHERE "))) {
+        } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
+        } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
+                                              task.column_id_, lease_hex))) {
+        } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
+          LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
+        } else if (published) {
+          ++published_idx;
+          if (deleted != 1) {
+            ret = OB_EAGAIN;
+          }
+        }
       }
     }
   }
@@ -1322,11 +1345,19 @@ int writeback_ai_task_chunk(observer::ObInnerSQLConnection &conn,
   } else if (OB_FAIL(conn.start_transaction())) {
     LOG_WARN("failed to start AI chunk writeback transaction", K(ret));
   } else {
+    ObSEArray<ObAIWorkerTaskGroup *, 16> ordered_chunk;
+    if (OB_FAIL(ordered_chunk.assign(chunk))) {
+    } else if (ordered_chunk.count() > 1) {
+      lib::ob_sort(ordered_chunk.begin(), ordered_chunk.end(),
+                   [](const ObAIWorkerTaskGroup *lhs, const ObAIWorkerTaskGroup *rhs) {
+                     return lhs->rowkey_predicate_.compare(rhs->rowkey_predicate_) < 0;
+                   });
+    }
     bool specs_verified = false;
     ObSEArray<uint64_t, 8> active_col_ids;
     ObSEArray<int64_t, 8> active_spec_versions;
-    for (int64_t i = 0; OB_SUCC(ret) && i < chunk.count(); ++i) {
-      const ObAIWorkerTaskGroup &grp = *chunk.at(i);
+    for (int64_t i = 0; OB_SUCC(ret) && i < ordered_chunk.count(); ++i) {
+      const ObAIWorkerTaskGroup &grp = *ordered_chunk.at(i);
       ret = writeback_ai_task_group_in_tx(conn, database_schema, base_schema, table_id,
                                           grp.rowkey_predicate_, grp.request_hex_,
                                           lease_hex, grp.tasks_,
@@ -1419,6 +1450,7 @@ int writeback_single_group_with_retry(observer::ObInnerSQLConnection &conn,
 
 int process_ai_task_batch(observer::ObInnerSQLConnection &conn,
                           lib::ObMutex &claim_mutex,
+                          ObAiService *service,
                           bool &did_work,
                           int64_t &next_wait_us)
 {
@@ -1448,11 +1480,24 @@ int process_ai_task_batch(observer::ObInnerSQLConnection &conn,
     return ret;
   }
 
+  if (OB_NOT_NULL(service) && claimed_requests.count() >= 4) {
+    // Chain-wake one peer worker when backlog exceeds a tiny single-row write.
+    service->wakeup();
+  }
+
   did_work = true;
-  if (OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
+  if (OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard(schema_guard))) {
     LOG_WARN("failed to get schema for AI task batch", K(ret));
   } else if (OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
     LOG_WARN("failed to load AI task base table", K(ret), K(table_id));
+  } else if (OB_ISNULL(base_schema)) {
+    if (OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
+      LOG_WARN("failed to refresh schema for AI task batch", K(ret));
+    } else if (OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
+      LOG_WARN("failed to load AI task base table after refresh", K(ret), K(table_id));
+    }
+  }
+  if (OB_FAIL(ret)) {
   } else if (OB_ISNULL(base_schema)
              || !base_schema->is_user_table()
              || base_schema->is_index_table()
@@ -1706,7 +1751,9 @@ int ObAiService::start()
 void ObAiService::stop()
 {
   ObThreadPool::stop();
-  wakeup();
+  ObThreadCondGuard guard(worker_cond_);
+  ++wakeup_epoch_;
+  worker_cond_.broadcast();
 }
 
 void ObAiService::wait()
@@ -1768,7 +1815,7 @@ void ObAiService::wakeup()
 {
   ObThreadCondGuard guard(worker_cond_);
   ++wakeup_epoch_;
-  worker_cond_.broadcast();
+  worker_cond_.signal();
 }
 
 void ObAiService::wait_for_work_(const int64_t wait_us, const uint64_t observed_epoch)
@@ -1790,7 +1837,9 @@ int ObAiService::ensure_startup_reclaimed_(observer::ObInnerSQLConnection &conn)
         LOG_WARN("startup AI task reclaim not ready yet", K(ret));
       } else {
         startup_reclaimed_.store(true, std::memory_order_release);
-        wakeup();
+        ObThreadCondGuard guard(worker_cond_);
+        ++wakeup_epoch_;
+        worker_cond_.broadcast();
       }
       conn.set_user_timeout(0);
     }
@@ -1811,7 +1860,7 @@ int ObAiService::process_one_round_(observer::ObInnerSQLConnection &conn,
     LOG_WARN("schema service is null for AI worker", K(ret));
   } else if (OB_FAIL(ensure_startup_reclaimed_(conn))) {
     next_wait_us = AI_WORKER_STARTUP_RETRY_US;
-  } else if (OB_FAIL(process_ai_task_batch(conn, claim_mutex_, did_work, next_wait_us))) {
+  } else if (OB_FAIL(process_ai_task_batch(conn, claim_mutex_, this, did_work, next_wait_us))) {
     LOG_WARN("failed to process centralized AI task batch", K(ret));
   }
   return ret;

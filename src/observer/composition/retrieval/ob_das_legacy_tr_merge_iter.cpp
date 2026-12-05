@@ -36,10 +36,13 @@ namespace
 constexpr int64_t FTS_COALESCE_MIN_BATCH_SIZE = 32;
 constexpr int64_t FTS_COALESCE_MAX_DF_RATIO = 6;
 
-int estimate_inv_token_doc_cnt(const ObTableScanParam &agg_param, int64_t &est_df)
+int estimate_inv_token_doc_cnt(const ObTableScanParam &agg_param,
+                               int64_t &logical_df,
+                               int64_t &cost_df)
 {
   int ret = OB_SUCCESS;
-  est_df = -1;
+  logical_df = -1;
+  cost_df = -1;
   int64_t logical_row_cnt = 0;
   int64_t physical_row_cnt = 0;
   ObSEArray<common::ObEstRowCountRecord, 1> est_records;
@@ -72,7 +75,8 @@ int estimate_inv_token_doc_cnt(const ObTableScanParam &agg_param, int64_t &est_d
                                                           logical_row_cnt,
                                                           physical_row_cnt))) {
     } else {
-      est_df = OB_MAX(logical_row_cnt, physical_row_cnt);
+      logical_df = logical_row_cnt;
+      cost_df = OB_MAX(logical_row_cnt, physical_row_cnt);
     }
   }
   return ret;
@@ -679,24 +683,36 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
         && !virtual_rangekeys.at(0).first.get_datum().is_null()
         && !virtual_rangekeys.at(batch_size - 1).first.get_datum().is_null();
     for (int64_t i = 0; OB_SUCC(ret) && i < dim_iter_cnt; ++i) {
-      if (!ir_ctdef_->need_inv_idx_agg()) {
+      int64_t est_df = -1;
+      bool has_cached_df = false;
+      if (daat_mode_ && !taat_mode_ && i < dim_iters_.count() && OB_NOT_NULL(dim_iters_[i])
+          && OB_SUCCESS == static_cast<storage::ObTextRetrievalDaaTTokenIter *>(dim_iters_[i])
+                               ->get_token_doc_cnt(est_df)) {
+        has_cached_df = true;
+      }
+      if (!ir_ctdef_->need_inv_idx_agg() || has_cached_df) {
       } else if (OB_FAIL(gen_inv_idx_scan_default_range(query_tokens_[i], inv_idx_scan_range))) {
       } else if (OB_FAIL(inv_agg_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
       }
 
       bool use_coalesced_range = false;
       if (OB_SUCC(ret) && can_coalesce_batch
-          && i < inv_agg_params_.count() && OB_NOT_NULL(inv_agg_params_[i])
-          && !inv_agg_params_[i]->key_ranges_.empty()) {
-        int64_t est_df = -1;
-        if (i < dim_iters_.count() && OB_NOT_NULL(dim_iters_[i])
-            && OB_SUCCESS == static_cast<storage::ObTextRetrievalDaaTTokenIter *>(dim_iters_[i])
-                                 ->get_token_doc_cnt(est_df)) {
-          // Reuse cached per-token df(t) on batches 2..N for the same tablet.
-        } else if (OB_SUCCESS != estimate_inv_token_doc_cnt(*inv_agg_params_[i], est_df)) {
-          est_df = -1;
+          && i < inv_agg_params_.count() && OB_NOT_NULL(inv_agg_params_[i])) {
+        int64_t coalesce_df = est_df;
+        if (!has_cached_df && !inv_agg_params_[i]->key_ranges_.empty()) {
+          int64_t logical_df = -1;
+          int64_t cost_df = -1;
+          if (OB_SUCCESS == estimate_inv_token_doc_cnt(*inv_agg_params_[i], logical_df, cost_df)) {
+            if (logical_df >= 0 && i < dim_iters_.count() && OB_NOT_NULL(dim_iters_[i])) {
+              static_cast<storage::ObTextRetrievalDaaTTokenIter *>(dim_iters_[i])
+                  ->set_preestimated_token_doc_cnt(logical_df);
+            }
+            coalesce_df = cost_df;
+          } else {
+            coalesce_df = -1;
+          }
         }
-        if (est_df >= 0 && est_df <= batch_size * FTS_COALESCE_MAX_DF_RATIO) {
+        if (coalesce_df >= 0 && coalesce_df <= batch_size * FTS_COALESCE_MAX_DF_RATIO) {
           use_coalesced_range = true;
         }
       }
@@ -739,11 +755,9 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
       } else {
         if (can_use_point_get) {
           inv_scan_params_[i]->is_get_ = true;
-          // Preserve Forward scan_order_ on tiny batches so blockscan stays enabled if a
-          // later rescan switches to coalesced range scan; use KeepOrder on large point-GET batches.
-          inv_scan_params_[i]->scan_flag_.scan_order_ =
-              (batch_size >= FTS_COALESCE_MIN_BATCH_SIZE) ? ObQueryFlag::KeepOrder
-                                                          : ObQueryFlag::Forward;
+          // virtual_rangekeys are strictly sorted by ascending doc_id, so Forward preserves
+          // exact ascending output order while keeping storage blockscan enabled.
+          inv_scan_params_[i]->scan_flag_.scan_order_ = ObQueryFlag::Forward;
         }
         if (batch_size > 0) {
           ObObj tmp_token_obj;

@@ -63,6 +63,16 @@ int ObTextStringHelper::read_real_string_data(
     ObString &str)
 {
   int ret = OB_SUCCESS;
+  if (!is_lob_storage(type)) {
+    return OB_SUCCESS;
+  } else if (has_lob_header && str.length() >= static_cast<int32_t>(sizeof(ObLobCommon))) {
+    const ObLobCommon *lob = reinterpret_cast<const ObLobCommon *>(str.ptr());
+    if (!lob->is_mem_loc_ && lob->in_row_) {
+      str.assign_ptr(lob->get_inrow_data_ptr(),
+                     static_cast<int32_t>(lob->get_byte_size(str.length())));
+      return OB_SUCCESS;
+    }
+  }
   const common::ObLobReadOptions *options = nullptr;
   if (OB_FAIL(exec_ctx.get_lob_read_options(options))) {
   } else {

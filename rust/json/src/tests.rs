@@ -2999,3 +2999,58 @@ fn owned_document_decode_keeps_nested_values_and_duplicate_order() {
     let output = OwnedEditor::from_document(document).unwrap().finish().unwrap();
     assert_eq!(output, expected);
 }
+
+#[test]
+fn contains_string_fast_path_respects_type_comparison_matrix() {
+    let mut no_temporal = |_: crate::BinaryValue<'_>, _: crate::BinaryValue<'_>| -> Result<std::cmp::Ordering, ()> {
+        unreachable!()
+    };
+    let cand_str = BinaryDocument::new([5, 3, b'a', b'b', b'c']).unwrap();
+    let cand_root = cand_str.root().unwrap();
+
+    // [ODaySecond("abc")] vs String("abc") -> UnsupportedTypes
+    let day_second = BinaryDocument::new([28, 3, b'a', b'b', b'c']).unwrap();
+    let arr_ds = BinaryDocument::new(binary::serialize_array(&[day_second.root().unwrap()]).unwrap()).unwrap();
+    assert!(matches!(
+        crate::compare::contains_with(arr_ds.root().unwrap(), cand_root, &mut no_temporal),
+        Err(crate::compare::OrderError::UnsupportedTypes)
+    ));
+
+    // [OYearMonth("abc")] vs String("abc") -> UnsupportedTypes
+    let year_month = BinaryDocument::new([29, 3, b'a', b'b', b'c']).unwrap();
+    let arr_ym = BinaryDocument::new(binary::serialize_array(&[year_month.root().unwrap()]).unwrap()).unwrap();
+    assert!(matches!(
+        crate::compare::contains_with(arr_ym.root().unwrap(), cand_root, &mut no_temporal),
+        Err(crate::compare::OrderError::UnsupportedTypes)
+    ));
+
+    // [OInt(1), String("abc")] vs String("abc") -> UnsupportedTypes on index 0
+    let o_int = BinaryDocument::new([18, 1]).unwrap();
+    let arr_oint = BinaryDocument::new(
+        binary::serialize_array(&[o_int.root().unwrap(), cand_root]).unwrap(),
+    ).unwrap();
+    assert!(matches!(
+        crate::compare::contains_with(arr_oint.root().unwrap(), cand_root, &mut no_temporal),
+        Err(crate::compare::OrderError::UnsupportedTypes)
+    ));
+
+    // [OBinary("abc")] vs String("abc") -> compatible (TYPE_COMPARISON == 0) -> Ok(true)
+    let o_bin = BinaryDocument::new([20, 3, b'a', b'b', b'c']).unwrap();
+    let arr_bin = BinaryDocument::new(binary::serialize_array(&[o_bin.root().unwrap()]).unwrap()).unwrap();
+    assert_eq!(
+        crate::compare::contains_with(arr_bin.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
+        true
+    );
+
+    // Flat string array + nested array fallback
+    let flat = BinaryDocument::new(parse_binary(br#"["x","abc","y"]"#, Default::default()).unwrap()).unwrap();
+    assert_eq!(
+        crate::compare::contains_with(flat.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
+        true
+    );
+    let nested = BinaryDocument::new(parse_binary(br#"["x",["abc"]]"#, Default::default()).unwrap()).unwrap();
+    assert_eq!(
+        crate::compare::contains_with(nested.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
+        true
+    );
+}

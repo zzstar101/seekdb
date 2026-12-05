@@ -340,28 +340,40 @@ int ObExecutingSqlStatRecord::move_to_sqlstat_cache(
 int ObExecutedSqlStatRecord::sum_stat_value(ObExecutingSqlStatRecord& executing_record)
 {
   int ret = OB_SUCCESS;
-  (void)ATOMIC_AAF(&executions_total_, executing_record.get_is_in_retry()? 0:1 );
-  (void)ATOMIC_AAF(&retry_total_, executing_record.get_is_in_retry()? 1:0 );
-  
-  (void)ATOMIC_AAF(&disk_reads_total_, executing_record.get_disk_reads_delta());
-  (void)ATOMIC_AAF(&buffer_gets_total_, executing_record.get_buffer_gets_delta());
-  (void)ATOMIC_AAF(&elapsed_time_total_, executing_record.get_elapsed_time_delta());
-  (void)ATOMIC_AAF(&cpu_time_total_, executing_record.get_cpu_time_delta());
-  (void)ATOMIC_AAF(&ccwait_total_, executing_record.get_ccwait_delta());
-  (void)ATOMIC_AAF(&userio_wait_total_, executing_record.get_userio_wait_delta());
-  (void)ATOMIC_AAF(&apwait_total_, executing_record.get_apwait_delta());
-  (void)ATOMIC_AAF(&physical_read_requests_total_, executing_record.get_physical_read_requests_delta());
-  (void)ATOMIC_AAF(&physical_read_bytes_total_, executing_record.get_physical_read_bytes_delta());
-  (void)ATOMIC_AAF(&write_throttle_total_, executing_record.get_write_throttle_delta());
-  (void)ATOMIC_AAF(&rows_processed_total_, executing_record.get_rows_processed_delta());
-  (void)ATOMIC_AAF(&memstore_read_rows_total_, executing_record.get_memstore_read_rows_delta());
-  (void)ATOMIC_AAF(&minor_ssstore_read_rows_total_, executing_record.get_minor_ssstore_read_rows_delta());
-  (void)ATOMIC_AAF(&major_ssstore_read_rows_total_, executing_record.get_major_ssstore_read_rows_delta());
-  (void)ATOMIC_AAF(&rpc_total_, executing_record.get_rpc_delta());
-  (void)ATOMIC_AAF(&fetches_total_, executing_record.get_fetches_delta());
-  (void)ATOMIC_AAF(&partition_total_, executing_record.get_partition_delta());
-  (void)ATOMIC_AAF(&nested_sql_total_, executing_record.get_nested_sql_delta());
-  (void)ATOMIC_AAF(&plan_cache_hit_total_, executing_record.is_plan_cache_hit());
+  if (executing_record.get_is_in_retry()) {
+    (void)ATOMIC_AAF(&retry_total_, 1);
+  } else {
+    (void)ATOMIC_AAF(&executions_total_, 1);
+  }
+
+#define ADD_IF_NONZERO(field, val)         \
+  do {                                     \
+    const auto v__ = (val);                \
+    if (0 != v__) {                        \
+      (void)ATOMIC_AAF(&(field), v__);     \
+    }                                      \
+  } while (0)
+
+  ADD_IF_NONZERO(disk_reads_total_, executing_record.get_disk_reads_delta());
+  ADD_IF_NONZERO(buffer_gets_total_, executing_record.get_buffer_gets_delta());
+  ADD_IF_NONZERO(elapsed_time_total_, executing_record.get_elapsed_time_delta());
+  ADD_IF_NONZERO(cpu_time_total_, executing_record.get_cpu_time_delta());
+  ADD_IF_NONZERO(ccwait_total_, executing_record.get_ccwait_delta());
+  ADD_IF_NONZERO(userio_wait_total_, executing_record.get_userio_wait_delta());
+  ADD_IF_NONZERO(apwait_total_, executing_record.get_apwait_delta());
+  ADD_IF_NONZERO(physical_read_requests_total_, executing_record.get_physical_read_requests_delta());
+  ADD_IF_NONZERO(physical_read_bytes_total_, executing_record.get_physical_read_bytes_delta());
+  ADD_IF_NONZERO(write_throttle_total_, executing_record.get_write_throttle_delta());
+  ADD_IF_NONZERO(rows_processed_total_, executing_record.get_rows_processed_delta());
+  ADD_IF_NONZERO(memstore_read_rows_total_, executing_record.get_memstore_read_rows_delta());
+  ADD_IF_NONZERO(minor_ssstore_read_rows_total_, executing_record.get_minor_ssstore_read_rows_delta());
+  ADD_IF_NONZERO(major_ssstore_read_rows_total_, executing_record.get_major_ssstore_read_rows_delta());
+  ADD_IF_NONZERO(rpc_total_, executing_record.get_rpc_delta());
+  ADD_IF_NONZERO(fetches_total_, executing_record.get_fetches_delta());
+  ADD_IF_NONZERO(partition_total_, executing_record.get_partition_delta());
+  ADD_IF_NONZERO(nested_sql_total_, executing_record.get_nested_sql_delta());
+  ADD_IF_NONZERO(plan_cache_hit_total_, executing_record.is_plan_cache_hit());
+#undef ADD_IF_NONZERO
   return OB_SUCCESS;
 }
 

@@ -1741,6 +1741,13 @@ int ObMvccRowCallback::checkpoint_callback()
     TRANS_LOG(ERROR, "checkpoint never called on submitted callback", KPC(this));
   } else if (OB_FAIL(value_.remove_callback(*this))) {
   } else if (OB_NOT_NULL(tnode_)) {
+    if (OB_NOT_NULL(memtable_)) {
+      // Uncommitted callback is being removed early (fast-commit / memtable removal),
+      // so trans_commit() will not run for it. Poison max_commit_version_ to SCN::max_scn()
+      // so quiescent delta_cache fails closed until this memtable is flushed.
+      memtable_->update_max_commit_version(share::SCN::max_scn());
+      memtable_->inc_commit_seq();
+    }
     (void)value_.update_dml_flag_(get_dml_flag(), tnode_->get_scn());
   }
 

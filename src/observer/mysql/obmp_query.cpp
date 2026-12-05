@@ -362,7 +362,10 @@ int ObMPQuery::process_single_stmt(const ObMultiStmtItem &multi_stmt_item,
   if (OB_FAIL(init_process_var(ctx_, multi_stmt_item, session))) {
   } else {
     //set session log_level.Must use ObThreadLogLevelUtils::clear() in pair
-    ObThreadLogLevelUtils::init(session.get_log_id_level_map());
+    const bool has_session_log_level = OB_NOT_NULL(session.get_log_id_level_map());
+    if (has_session_log_level) {
+      ObThreadLogLevelUtils::init(session.get_log_id_level_map());
+    }
     bool is_trans_ctrl_cmd = false;
     bool do_trans_ctrl_opt = false;
     bool do_fast_set_opt = false;
@@ -435,7 +438,9 @@ int ObMPQuery::process_single_stmt(const ObMultiStmtItem &multi_stmt_item,
         session.set_session_in_retry(retry_ctrl_.need_retry());
       } while (RETRY_TYPE_LOCAL == retry_ctrl_.get_retry_type());
     }
-    ObThreadLogLevelUtils::clear();
+    if (has_session_log_level) {
+      ObThreadLogLevelUtils::clear();
+    }
     const int64_t debug_sync_timeout = config::debug_sync_timeout();
     if (debug_sync_timeout > 0) {
       // ignore thread local debug sync actions to session actions failed
@@ -841,10 +846,8 @@ int ObMPQuery::do_process_fast_set_session(ObSQLSessionInfo &session,
 {
   int ret = exec_ret;
   ObAuditRecordData &audit_record = session.get_raw_audit_record();
-  ObExecutingSqlStatRecord sqlstat_record;
   audit_record.try_cnt_++;
   const ObString &sql = ctx_.multi_stmt_item_.get_sql();
-  const bool enable_sqlstat = session.is_sqlstat_enabled();
   single_process_timestamp_ = ObTimeUtility::current_time();
   ObReqTimeGuard req_timeinfo_guard;
   need_disconnect = false;
@@ -852,12 +855,6 @@ int ObMPQuery::do_process_fast_set_session(ObSQLSessionInfo &session,
   session.reset_plsql_exec_time();
   session.set_stmt_type(stmt::T_VARIABLE_SET);
   audit_record.exec_record_.record_start();
-  if (enable_sqlstat) {
-    sqlstat_record.record_sqlstat_start_value(
-        ::oceanbase::observer::get_observer_sql_engine()->get_query_runtime_environment());
-    sqlstat_record.set_is_in_retry(false);
-    session.sql_sess_record_sql_stat_start_value(sqlstat_record);
-  }
   if (OB_SUCC(ret) && OB_FAIL(set_session_active(sql, session, single_process_timestamp_))) {
   } else {
     exec_start_timestamp_ = single_process_timestamp_;
@@ -881,13 +878,6 @@ int ObMPQuery::do_process_fast_set_session(ObSQLSessionInfo &session,
   audit_record.exec_record_.record_end();
   audit_record.stmt_type_ = stmt::T_VARIABLE_SET;
   audit_record.update_event_stage_state();
-  if (enable_sqlstat) {
-    sqlstat_record.record_sqlstat_end_value(
-        ::oceanbase::observer::get_observer_sql_engine()->get_query_runtime_environment());
-    sqlstat_record.set_rows_processed(0);
-    sqlstat_record.set_partition_cnt(0);
-    sqlstat_record.set_is_plan_cache_hit(false);
-  }
   audit_record.status_ = (0 == ret || OB_ITER_END == ret) ? 0 : ret;
   clear_wb_content(session);
   return ret;
@@ -902,12 +892,10 @@ OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
 {
   int ret = OB_SUCCESS;
   ObAuditRecordData &audit_record = session.get_raw_audit_record();
-  ObExecutingSqlStatRecord sqlstat_record;
   audit_record.try_cnt_++;
   bool is_diagnostics_stmt = false;
   bool need_response_error = true;
   const ObString &sql = ctx_.multi_stmt_item_.get_sql();
-  const bool enable_sqlstat = session.is_sqlstat_enabled();
   bool is_rollback = false;
   bool is_commit = false;
   ObString trimmed_sql = sql.trim();
@@ -935,12 +923,6 @@ OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
   if (OB_SUCC(ret)) {
     {
       audit_record.exec_record_.record_start();
-    }
-    if (enable_sqlstat) {
-      sqlstat_record.record_sqlstat_start_value(
-          ::oceanbase::observer::get_observer_sql_engine()->get_query_runtime_environment());
-      sqlstat_record.set_is_in_retry(false);
-      session.sql_sess_record_sql_stat_start_value(sqlstat_record);
     }
     if (OB_FAIL(set_session_active(sql, session, single_process_timestamp_))) {
     } else {
@@ -1016,13 +998,6 @@ OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
     audit_record.exec_record_.record_end();
     audit_record.stmt_type_ = stmt_type;
     audit_record.update_event_stage_state();
-  }
-  if (enable_sqlstat) {
-    sqlstat_record.record_sqlstat_end_value(
-        ::oceanbase::observer::get_observer_sql_engine()->get_query_runtime_environment());
-    sqlstat_record.set_rows_processed(0);
-    sqlstat_record.set_partition_cnt(0);
-    sqlstat_record.set_is_plan_cache_hit(ctx_.plan_cache_hit_);
   }
 
   audit_record.status_ = (0 == ret || OB_ITER_END == ret)

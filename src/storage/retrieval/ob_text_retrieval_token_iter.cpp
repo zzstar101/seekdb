@@ -42,7 +42,7 @@ ObTextRetrievalTokenIter::ObTextRetrievalTokenIter()
     relevance_calc_exprs_(),
     skip_(nullptr),
     max_batch_size_(0),
-    token_doc_cnt_(0),
+    token_doc_cnt_(-1),
     max_token_relevance_(-1.0),
     advance_doc_id_(),
     token_doc_cnt_calculated_(false),
@@ -91,6 +91,7 @@ int ObTextRetrievalTokenIter::init(const ObTextRetrievalScanIterParam &iter_para
 void ObTextRetrievalTokenIter::reset()
 {
   relevance_calc_exprs_.reset();
+  token_doc_cnt_ = -1;
   token_doc_cnt_calculated_ = false;
 }
 
@@ -99,6 +100,7 @@ void ObTextRetrievalTokenIter::reuse()
   if (inv_idx_agg_cache_mode_ && !inv_idx_agg_param_->need_switch_param_) {
     // do nothing
   } else {
+    token_doc_cnt_ = -1;
     token_doc_cnt_calculated_ = false;
   }
 }
@@ -356,33 +358,36 @@ int ObTextRetrievalTokenIter::update_scan_param(const ObString &token, common::O
 int ObTextRetrievalTokenIter::estimate_token_doc_cnt()
 {
   int ret = OB_SUCCESS;
-  int64_t logical_row_cnt = 0;
-  int64_t physical_row_cnt = 0;
-  ObSEArray<ObEstRowCountRecord, 1> est_records;
-  ObArenaAllocator allocator;
-  const int64_t timeout_us = THIS_WORKER.get_timeout_remain();
-  ObAccessService *access_service = NULL;
-  storage::ObTableScanRange table_scan_range;
-  ObSimpleBatch batch;
-  batch.type_ = ObSimpleBatch::T_SCAN;
-  batch.range_ = &inv_idx_agg_param_->key_ranges_.at(0);
-  ObTableScanParam est_param;
-  est_param.index_id_ = inv_idx_agg_param_->index_id_;
-  est_param.scan_flag_ = inv_idx_agg_param_->scan_flag_;
-  est_param.tablet_id_ = inv_idx_agg_param_->tablet_id_;
-  est_param.tx_id_ = inv_idx_agg_param_->tx_id_;
-  est_param.schema_version_ = inv_idx_agg_param_->schema_version_;
-  est_param.frozen_version_ = GET_BATCH_ROWS_READ_SNAPSHOT_VERSION;
-  if (OB_ISNULL(access_service = ::oceanbase::share::server_service<::oceanbase::storage::ObAccessService>())) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(table_scan_range.init(*inv_idx_agg_param_, batch, allocator))) {
-  } else if (OB_FAIL(access_service->estimate_row_count(est_param,
-                                                        table_scan_range,
-                                                        timeout_us,
-                                                        est_records,
-                                                        logical_row_cnt,
-                                                        physical_row_cnt))) {
-  } else {
+  int64_t logical_row_cnt = token_doc_cnt_;
+  if (logical_row_cnt < 0) {
+    int64_t physical_row_cnt = 0;
+    ObSEArray<ObEstRowCountRecord, 1> est_records;
+    ObArenaAllocator allocator;
+    const int64_t timeout_us = THIS_WORKER.get_timeout_remain();
+    ObAccessService *access_service = NULL;
+    storage::ObTableScanRange table_scan_range;
+    ObSimpleBatch batch;
+    batch.type_ = ObSimpleBatch::T_SCAN;
+    batch.range_ = &inv_idx_agg_param_->key_ranges_.at(0);
+    ObTableScanParam est_param;
+    est_param.index_id_ = inv_idx_agg_param_->index_id_;
+    est_param.scan_flag_ = inv_idx_agg_param_->scan_flag_;
+    est_param.tablet_id_ = inv_idx_agg_param_->tablet_id_;
+    est_param.tx_id_ = inv_idx_agg_param_->tx_id_;
+    est_param.schema_version_ = inv_idx_agg_param_->schema_version_;
+    est_param.frozen_version_ = GET_BATCH_ROWS_READ_SNAPSHOT_VERSION;
+    if (OB_ISNULL(access_service = ::oceanbase::share::server_service<::oceanbase::storage::ObAccessService>())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(table_scan_range.init(*inv_idx_agg_param_, batch, allocator))) {
+    } else if (OB_FAIL(access_service->estimate_row_count(est_param,
+                                                          table_scan_range,
+                                                          timeout_us,
+                                                          est_records,
+                                                          logical_row_cnt,
+                                                          physical_row_cnt))) {
+    }
+  }
+  if (OB_SUCC(ret)) {
     token_doc_cnt_ = logical_row_cnt;
     token_doc_cnt_calculated_ = true;
     sql::ObExpr *total_doc_cnt_param_expr = relevance_expr_->args_[sql::ObExprBM25::TOTAL_DOC_CNT_PARAM_IDX];
@@ -498,7 +503,8 @@ int ObTextRetrievalDaaTTokenIter::save_relevances_and_docids()
   int ret = OB_SUCCESS;
   if (OB_ISNULL(relevance_expr_) || OB_ISNULL(inv_scan_domain_id_col_)) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(relevance_expr_->eval_batch(*eval_ctx_, *token_iter_->get_skip(), count_))) {
+  } else if ((!eval_ctx_->is_vectorized() || !token_iter_->is_relevance_evaluated_in_batch())
+             && OB_FAIL(relevance_expr_->eval_batch(*eval_ctx_, *token_iter_->get_skip(), count_))) {
   } else {
     cur_idx_ = 0;
     const ObDatumVector &relevance_datum = relevance_expr_->locate_expr_datumvector(*eval_ctx_);

@@ -365,21 +365,29 @@ void ObPhysicalPlan::update_plan_stat(const ObAuditRecordData &record,
     }
   } else { // long route stat begin
     execute_count = ATOMIC_AAF(&stat_.execute_times_, 1);
-    ATOMIC_AAF(&(stat_.total_process_time_), record.get_process_time());
-    ATOMIC_AAF(&(stat_.disk_reads_), record.exec_record_.get_io_read_count());
-    ATOMIC_AAF(&(stat_.direct_writes_), record.exec_record_.get_io_write_count());
-    ATOMIC_AAF(&(stat_.buffer_gets_), 2 * record.exec_record_.get_row_cache_hit()
-                                      + 2 * record.exec_record_.get_fuse_row_cache_hit()
-                                      + 2 * record.exec_record_.get_bloom_filter_filts()
-                                      + record.exec_record_.get_block_cache_hit()
-                                      + record.exec_record_.get_io_read_count());
-    ATOMIC_AAF(&(stat_.application_wait_time_), record.exec_record_.get_application_time());
-    ATOMIC_AAF(&(stat_.concurrency_wait_time_), record.exec_record_.get_concurrency_time());
-    ATOMIC_AAF(&(stat_.user_io_wait_time_), record.exec_record_.get_user_io_time());
-    ATOMIC_AAF(&(stat_.rows_processed_), record.return_rows_ + record.affected_rows_);
-    ATOMIC_AAF(&(stat_.elapsed_time_), record.get_elapsed_time());
-    ATOMIC_AAF(&(stat_.cpu_time_), record.get_elapsed_time() - record.exec_record_.wait_time_end_
-                                   - (record.exec_timestamp_.run_ts_ - record.exec_timestamp_.receive_ts_));
+#define PLAN_STAT_ADD_NONZERO(field, val)    \
+    do {                                     \
+      const auto v__ = (val);                \
+      if (0 != v__) {                        \
+        ATOMIC_AAF(&(field), v__);           \
+      }                                      \
+    } while (0)
+    PLAN_STAT_ADD_NONZERO(stat_.total_process_time_, record.get_process_time());
+    PLAN_STAT_ADD_NONZERO(stat_.disk_reads_, record.exec_record_.get_io_read_count());
+    PLAN_STAT_ADD_NONZERO(stat_.direct_writes_, record.exec_record_.get_io_write_count());
+    PLAN_STAT_ADD_NONZERO(stat_.buffer_gets_, 2 * record.exec_record_.get_row_cache_hit()
+                                              + 2 * record.exec_record_.get_fuse_row_cache_hit()
+                                              + 2 * record.exec_record_.get_bloom_filter_filts()
+                                              + record.exec_record_.get_block_cache_hit()
+                                              + record.exec_record_.get_io_read_count());
+    PLAN_STAT_ADD_NONZERO(stat_.application_wait_time_, record.exec_record_.get_application_time());
+    PLAN_STAT_ADD_NONZERO(stat_.concurrency_wait_time_, record.exec_record_.get_concurrency_time());
+    PLAN_STAT_ADD_NONZERO(stat_.user_io_wait_time_, record.exec_record_.get_user_io_time());
+    PLAN_STAT_ADD_NONZERO(stat_.rows_processed_, record.return_rows_ + record.affected_rows_);
+    PLAN_STAT_ADD_NONZERO(stat_.elapsed_time_, record.get_elapsed_time());
+    PLAN_STAT_ADD_NONZERO(stat_.cpu_time_, record.get_elapsed_time() - record.exec_record_.wait_time_end_
+                                           - (record.exec_timestamp_.run_ts_ - record.exec_timestamp_.receive_ts_));
+#undef PLAN_STAT_ADD_NONZERO
     // ATOMIC_STORE(&(stat_.expected_worker_count_), record.expected_worker_cnt_);
 
     if (is_first) {

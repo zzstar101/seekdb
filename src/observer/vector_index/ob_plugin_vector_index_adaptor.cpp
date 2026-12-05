@@ -1348,6 +1348,10 @@ bool ObPluginVectorIndexAdaptor::inspect_delta_tablet_state(bool &is_quiescent,
         break;
       }
       const SCN commit_scn = mt->get_max_commit_version();
+      if (SCN::max_scn() == commit_scn) {
+        quiescent = false;
+        break;
+      }
       if (commit_scn.is_valid_and_not_min() && commit_scn > max_commit_scn) {
         max_commit_scn = commit_scn;
       }
@@ -1448,10 +1452,9 @@ int ObPluginVectorIndexAdaptor::try_get_cached_delta_bitmap(ObVectorQueryAdaptor
           && cur_seq == cur_seq_before
           && incr_data_->delta_cache_seq_ == cur_seq
           && incr_data_->delta_cache_tablet_sig_ == cur_sig
-          && incr_data_->delta_cache_scn_.is_valid_and_not_min()
+          && incr_data_->delta_cache_scn_ == cur_max_commit_scn
           && (!cur_max_commit_scn.is_valid_and_not_min()
-              || cur_max_commit_scn <= incr_data_->delta_cache_scn_)
-          && query_scn >= incr_data_->delta_cache_scn_
+              || (SCN::max_scn() != cur_max_commit_scn && query_scn >= cur_max_commit_scn))
           && OB_NOT_NULL(incr_data_->delta_cache_insert_bitmap_)
           && OB_NOT_NULL(incr_data_->delta_cache_delete_bitmap_)) {
         if (OB_FAIL(ctx->init_bitmaps())) {
@@ -1500,11 +1503,22 @@ void ObPluginVectorIndexAdaptor::try_populate_delta_bitmap_cache(ObVectorQueryAd
       || after_max_commit_scn != max_commit_before) {
     return;
   }
-  if (after_max_commit_scn.is_valid_and_not_min() && after_max_commit_scn > query_scn) {
+  if (after_max_commit_scn.is_valid_and_not_min()
+      && (SCN::max_scn() == after_max_commit_scn || after_max_commit_scn > query_scn)) {
     return;
   }
   if (ATOMIC_LOAD(&incr_data_->delta_dml_seq_) != seq_before) {
     return;
+  }
+  // Avoid bitmap copy and W-lock stampede if a peer reader already populated this exact state.
+  {
+    TCRLockGuard rd_guard(incr_data_->delta_cache_rwlock_);
+    if (incr_data_->delta_cache_valid_
+        && incr_data_->delta_cache_seq_ == seq_before
+        && incr_data_->delta_cache_tablet_sig_ == sig_before
+        && incr_data_->delta_cache_scn_ == max_commit_before) {
+      return;
+    }
   }
 
   lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPI"));
@@ -1516,7 +1530,12 @@ void ObPluginVectorIndexAdaptor::try_populate_delta_bitmap_cache(ObVectorQueryAd
   }
   if (OB_SUCC(ret) && OB_NOT_NULL(new_ins) && OB_NOT_NULL(new_del)) {
     TCWLockGuard wr_guard(incr_data_->delta_cache_rwlock_);
-    if (ATOMIC_LOAD(&incr_data_->delta_dml_seq_) == seq_before) {
+    const bool already_cached =
+        incr_data_->delta_cache_valid_
+        && incr_data_->delta_cache_seq_ == seq_before
+        && incr_data_->delta_cache_tablet_sig_ == sig_before
+        && incr_data_->delta_cache_scn_ == max_commit_before;
+    if (!already_cached && ATOMIC_LOAD(&incr_data_->delta_dml_seq_) == seq_before) {
       if (OB_NOT_NULL(incr_data_->delta_cache_insert_bitmap_)) {
         roaring::api::roaring64_bitmap_free(incr_data_->delta_cache_insert_bitmap_);
       }
@@ -1527,7 +1546,7 @@ void ObPluginVectorIndexAdaptor::try_populate_delta_bitmap_cache(ObVectorQueryAd
       incr_data_->delta_cache_delete_bitmap_ = new_del;
       incr_data_->delta_cache_seq_ = seq_before;
       incr_data_->delta_cache_tablet_sig_ = sig_before;
-      incr_data_->delta_cache_scn_ = query_scn;
+      incr_data_->delta_cache_scn_ = max_commit_before;
       incr_data_->delta_cache_valid_ = true;
       new_ins = nullptr;
       new_del = nullptr;
@@ -4069,15 +4088,12 @@ int ObPluginVectorIndexAdaptor::query_next_result(ObVectorQueryAdaptorResultCont
 
     int64_t incr_cnt = 0;
     int64_t snap_cnt = 0;
-    if (OB_FAIL(ret)) {
-    } else if (OB_NOT_NULL(get_incr_index()) && OB_FAIL(obvectorutil::get_index_number(get_incr_index(), incr_cnt))) {
-    } else if (OB_NOT_NULL(get_snap_index()) && OB_FAIL(obvectorutil::get_index_number(get_snap_index(), snap_cnt))) {
-    }
 
     if (OB_SUCC(ret)) {
       lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIndexVsagADP"));
       TCRLockGuard lock_guard(incr_data_->mem_data_rwlock_);
-      if (incr_cnt > 0 && is_mem_data_init_atomic(VIRT_INC)) {
+      if (OB_NOT_NULL(get_incr_index()) && OB_FAIL(obvectorutil::get_index_number(get_incr_index(), incr_cnt))) {
+      } else if (incr_cnt > 0 && is_mem_data_init_atomic(VIRT_INC)) {
         if (OB_FAIL(obvectorutil::knn_search(get_incr_index(),
                                              query_vector,
                                              dim,
@@ -4127,7 +4143,8 @@ int ObPluginVectorIndexAdaptor::query_next_result(ObVectorQueryAdaptorResultCont
       TCRLockGuard lock_guard(snap_data_->mem_data_rwlock_);
 
       bool is_pre_filter = ctx->is_prefilter_valid();
-      if (snap_cnt > 0 && is_mem_data_init_atomic(VIRT_SNAP)) {
+      if (OB_NOT_NULL(get_snap_index()) && OB_FAIL(obvectorutil::get_index_number(get_snap_index(), snap_cnt))) {
+      } else if (snap_cnt > 0 && is_mem_data_init_atomic(VIRT_SNAP)) {
         if (OB_FAIL(obvectorutil::knn_search(get_snap_index(),
                                              query_vector,
                                              dim,

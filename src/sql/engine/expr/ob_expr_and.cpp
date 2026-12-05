@@ -187,6 +187,7 @@ int ObExprAnd::eval_and_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
           } else if (false == curr_datum->get_bool()) {
             results[j].set_bool(false);
             my_skip.set(j);
+            ++skip_cnt;
           } else {
             //do nothing
           }
@@ -202,6 +203,7 @@ int ObExprAnd::eval_and_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
           } else if (false == curr_datum->get_bool()) {
             results[j].set_bool(false);
             my_skip.set(j);
+            ++skip_cnt;
           } else {
             //do nothing
           }

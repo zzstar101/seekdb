@@ -860,10 +860,21 @@ int ObDASHNSWScanIter::process_adaptor_state(bool is_vectorized)
       LOG_WARN("failed to process adaptor state hnsw", K(extra_column_count_), K(is_primary_pre_with_rowkey_with_filter_),
                                                        K(data_filter_ctdef_), K(vec_index_type_), K(vec_idx_try_path_), K(adaptive_ctx_));
     }
+  } else if (is_adaptive_filter() && OB_NOT_NULL(exec_ctx_)) {
+    // Record winning path only when pending retry votes exist, avoiding steady-state atomic churn
+    // while preventing rare retries from permanently flipping a predominantly successful path.
+    ObPhysicalPlanCtx *plan_ctx = GET_PHY_PLAN_CTX(*exec_ctx_);
+    if (OB_NOT_NULL(plan_ctx) && OB_NOT_NULL(plan_ctx->get_phy_plan())) {
+      ObPlanStat *plan_stat = const_cast<ObPlanStat *>(&(plan_ctx->get_phy_plan()->stat_));
+      if (ATOMIC_LOAD(&(plan_stat->vec_index_exec_ctx_.record_count_)) > 0) {
+        (void)updata_vec_exec_ctx(plan_stat);
+      }
+    }
   }
   // A filtered HNSW search can exhaust a graph component before finding all
   // requested VIDs. Rebuild the filter at the same SQL snapshot.
-  if (OB_SUCC(ret) && empty_filter_fallback_ready_ && OB_NOT_NULL(adaptor_vid_iter_)
+  // Skip fallback when exact brute-force already scored 100% of matching rows.
+  if (OB_SUCC(ret) && empty_filter_fallback_ready_ && !go_brute_force_ && OB_NOT_NULL(adaptor_vid_iter_)
       && adaptor_vid_iter_->get_total() < limit_param_.limit_ + limit_param_.offset_
       && (is_pre_filter() || (is_adaptive_filter() && is_iter_filter()))
       && !is_ipivf() && !is_hnsw_bq() && vec_aux_ctdef_->relevance_col_cnt_ == 0
@@ -2023,6 +2034,12 @@ int ObDASHNSWScanIter::get_vid_from_idx_filter(
   go_brute_force_ = true;
   if (is_ipivf()) {
     go_brute_force_ = false;
+    ObVidBound bound;
+    if (!ada_ctx->is_prefilter_valid()) {
+      if (OB_FAIL(adaptor->get_vid_bound(bound))) {
+      } else if (OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
+      }
+    }
   }
   bool index_end = false;
   ObArray<double*> relevance_record;
@@ -2095,6 +2112,12 @@ int ObDASHNSWScanIter::get_vid_from_idx_filter(
           // do not choose brue force, just add vids to bitmap
           if (go_brute_force_) {
             go_brute_force_ = false;
+            if (!ada_ctx->is_prefilter_valid()) {
+              ObVidBound bound;
+              if (OB_FAIL(adaptor->get_vid_bound(bound))) {
+              } else if (OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
+              }
+            }
             lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPI"));
             for (int j = 0; OB_SUCC(ret) && j < brute_cnt; ++j) {
               if (OB_FAIL(adaptor->add_extra_valid_vid_without_malloc_guard(ada_ctx, vids[j]))) {
@@ -2145,6 +2168,12 @@ int ObDASHNSWScanIter::get_vid_from_idx_filter(
           // first, add vids into bitmap
           if (go_brute_force_) {
             go_brute_force_ = false;
+            if (!ada_ctx->is_prefilter_valid()) {
+              ObVidBound bound;
+              if (OB_FAIL(adaptor->get_vid_bound(bound))) {
+              } else if (OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
+              }
+            }
             for (int j = 0; OB_SUCC(ret) && j < brute_cnt; ++j) {
               if (OB_FAIL(adaptor->add_extra_valid_vid(ada_ctx, vids[j]))) {
               }
@@ -2207,6 +2236,12 @@ int ObDASHNSWScanIter::get_pk_increment_from_idx_filter(
   go_brute_force_ = true;
   if (is_ipivf()) {
     go_brute_force_ = false;
+    ObVidBound bound;
+    if (!ada_ctx->is_prefilter_valid()) {
+      if (OB_FAIL(adaptor->get_vid_bound(bound))) {
+      } else if (OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
+      }
+    }
   }
   bool index_end = false;
   ObArray<double*> relevance_record;
@@ -2237,6 +2272,12 @@ int ObDASHNSWScanIter::get_pk_increment_from_idx_filter(
           // do not choose brue force, just add vids to bitmap
           if (go_brute_force_) {
             go_brute_force_ = false;
+            if (!ada_ctx->is_prefilter_valid()) {
+              ObVidBound bound;
+              if (OB_FAIL(adaptor->get_vid_bound(bound))) {
+              } else if (OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
+              }
+            }
             lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPI"));
             for (int j = 0; OB_SUCC(ret) && j < brute_cnt; ++j) {
               if (OB_FAIL(adaptor->add_extra_valid_vid_without_malloc_guard(ada_ctx, vids[j]))) {
@@ -2344,15 +2385,18 @@ int ObDASHNSWScanIter::process_adaptor_state_pre_filter_with_idx_filter(
     int64_t batch_row_count = vec_aux_rtdef_->eval_ctx_->max_batch_size_ > 0 ?
                                 min(vec_aux_rtdef_->eval_ctx_->max_batch_size_, ObVectorParamData::VI_PARAM_DATA_BATCH_SIZE) :
                                 ObVectorParamData::VI_PARAM_DATA_BATCH_SIZE;
-    ObVidBound bound;
-    if (OB_FAIL(adaptor->get_vid_bound(bound))) {
-    } else if (!ada_ctx->is_prefilter_valid() && OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_))) {
-    } else if (OB_ISNULL(vids = static_cast<int64_t *>(allocator.alloc(sizeof(int64_t) * MAX_HNSW_BRUTE_FORCE_SIZE)))) {
+    if (OB_ISNULL(vids = static_cast<int64_t *>(allocator.alloc(sizeof(int64_t) * MAX_HNSW_BRUTE_FORCE_SIZE)))) {
       ret = OB_ALLOCATE_MEMORY_FAILED;
     } else if (use_vid_) {
       ret = get_vid_from_idx_filter(ada_ctx, adaptor, vids, brute_cnt, is_vectorized, batch_row_count);
     } else {
-      ret = get_pk_increment_from_idx_filter(ada_ctx, adaptor, vids, brute_cnt, is_vectorized, batch_row_count);
+      ObVidBound bound;
+      if (!ada_ctx->is_prefilter_valid()
+          && (OB_FAIL(adaptor->get_vid_bound(bound))
+              || OB_FAIL(ada_ctx->init_prefilter(bound.min_vid_, bound.max_vid_)))) {
+      } else {
+        ret = get_pk_increment_from_idx_filter(ada_ctx, adaptor, vids, brute_cnt, is_vectorized, batch_row_count);
+      }
     }
   }
 
@@ -2461,6 +2505,29 @@ int ObDASHNSWScanIter::process_adaptor_state_post_filter(
     } else if (OB_FAIL(post_query_vid_with_filter(ada_ctx, adaptor, hnsw_max_iter_scan_nums, iter_scan_total_num, is_vectorized))) {
     } else if (query_cond_.query_limit_ == 0) {
       end_search = true;
+    }
+  }
+  // Multi-iteration post-iterative filter appends later iterations' closer hits after
+  // earlier iterations' farther hits; re-sort collected results by distance ascending.
+  if (OB_SUCC(ret) && adaptive_ctx_.iter_times_ > 1 && !is_ipivf()
+      && OB_NOT_NULL(adaptor_vid_iter_) && adaptor_vid_iter_->get_total() > 1
+      && 0 == adaptor_vid_iter_->get_extra_column_count()) {
+    const int64_t total = adaptor_vid_iter_->get_total();
+    int64_t *vids = adaptor_vid_iter_->get_vids();
+    float *dists = adaptor_vid_iter_->get_distance();
+    if (OB_NOT_NULL(vids) && OB_NOT_NULL(dists)) {
+      for (int64_t i = 1; i < total; ++i) {
+        const float key_d = dists[i];
+        const int64_t key_v = vids[i];
+        int64_t j = i - 1;
+        while (j >= 0 && dists[j] > key_d) {
+          dists[j + 1] = dists[j];
+          vids[j + 1] = vids[j];
+          --j;
+        }
+        dists[j + 1] = key_d;
+        vids[j + 1] = key_v;
+      }
     }
   }
   return ret;

@@ -780,6 +780,8 @@ int ObPluginVectorIndexUtils::refresh_adp_from_table(
     schema::ObIndexType delta_type = adapter->is_hybrid_index()? INDEX_TYPE_HYBRID_INDEX_LOG_LOCAL: INDEX_TYPE_VEC_DELTA_BUFFER_LOCAL;
     if (OB_FAIL(try_sync_snapshot_memdata(
             adapter, create_new_adapter, target_scn, allocator, lob_read_options))) {
+    } else if (OB_ISNULL(adapter)) {
+      ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(read_local_tablet(adapter,
                                   target_scn,
                                   delta_type,

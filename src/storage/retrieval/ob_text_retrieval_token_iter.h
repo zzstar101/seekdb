@@ -80,6 +80,14 @@ public:
 public:
   sql::ObBitVector *get_skip() { return skip_; }
   int get_token_doc_cnt(int64_t &token_doc_cnt) const;
+  void set_preestimated_token_doc_cnt(const int64_t token_doc_cnt)
+  {
+    if (!token_doc_cnt_calculated_ && token_doc_cnt >= 0) {
+      token_doc_cnt_ = token_doc_cnt;
+    }
+  }
+  bool has_preestimated_token_doc_cnt() const { return token_doc_cnt_ >= 0; }
+  bool is_relevance_evaluated_in_batch() const { return inv_idx_agg_iter_ != nullptr; }
   double get_max_token_relevance() const { return max_token_relevance_; }
 private:
   int init_calc_exprs_in_relevance_expr();
@@ -134,6 +142,12 @@ public:
   virtual int get_curr_id(const ObDatum *&id_datum) const override;
 public:
   int get_token_doc_cnt(int64_t &token_doc_cnt) const { return token_iter_->get_token_doc_cnt(token_doc_cnt); }
+  void set_preestimated_token_doc_cnt(const int64_t token_doc_cnt)
+  {
+    if (OB_NOT_NULL(token_iter_)) {
+      token_iter_->set_preestimated_token_doc_cnt(token_doc_cnt);
+    }
+  }
   virtual int get_dim_max_score(double &score) override {
     int ret = OB_SUCCESS;
     score = token_iter_->get_max_token_relevance();

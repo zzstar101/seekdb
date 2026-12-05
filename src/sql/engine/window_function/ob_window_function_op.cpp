@@ -1350,12 +1350,34 @@ int ObWindowFunctionOp::init_mem_context()
   return ret;
 }
 
+static bool can_use_fast_row_number(const ObWindowFunctionSpec &spec)
+{
+  if (1 != spec.wf_infos_.count()
+      || spec.single_part_parallel_
+      || spec.range_dist_parallel_
+      || spec.is_participator()
+      || spec.is_consolidator()) {
+    return false;
+  }
+  const WinFuncInfo &wf_info = spec.wf_infos_.at(0);
+  return T_WIN_FUN_ROW_NUMBER == wf_info.func_type_
+      && wf_info.partition_exprs_.empty()
+      && !wf_info.can_push_down_
+      && OB_NOT_NULL(wf_info.expr_)
+      && ObIntType == wf_info.expr_->datum_meta_.type_;
+}
+
 int ObWindowFunctionOp::inner_open()
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(ObOperator::inner_open())) {
   } else if (OB_ISNULL(ctx_.get_my_session())) {
     ret = OB_ERR_UNEXPECTED;
+  } else if (can_use_fast_row_number(MY_SPEC)) {
+    fast_row_number_only_ = true;
+    fast_row_num_ = 0;
+    iter_end_ = false;
+    child_iter_end_ = false;
   } else if (OB_FAIL(next_row_.init(local_allocator_, child_->get_spec().output_.count()))) {
   } else if (OB_FAIL(init())) {
   } else if (MY_SPEC.enable_hash_base_distinct_
@@ -1369,6 +1391,15 @@ int ObWindowFunctionOp::inner_open()
 int ObWindowFunctionOp::inner_rescan()
 {
   int ret = OB_SUCCESS;
+  if (fast_row_number_only_) {
+    if (OB_FAIL(ObOperator::inner_rescan())) {
+    } else {
+      fast_row_num_ = 0;
+      iter_end_ = false;
+      child_iter_end_ = false;
+    }
+    return ret;
+  }
   if (OB_FAIL(ObOperator::inner_rescan())) {
   } else if (OB_ISNULL(ctx_.get_my_session())) {
     ret = OB_ERR_UNEXPECTED;
@@ -1421,6 +1452,11 @@ int ObWindowFunctionOp::inner_rescan()
 
 int ObWindowFunctionOp::inner_close()
 {
+  if (fast_row_number_only_) {
+    fast_row_number_only_ = false;
+    fast_row_num_ = 0;
+    return ObOperator::inner_close();
+  }
   sql_mem_processor_.unregister_profile();
   curr_row_collect_values_.reset();
   input_rows_.foreach_store([](RowsStore *&s) { s->ra_rs_.reset(); return OB_SUCCESS; });
@@ -1802,6 +1838,23 @@ int ObWindowFunctionOp::set_compute_result_for_invalid_frame(WinFuncCell &wf_cel
 int ObWindowFunctionOp::inner_get_next_row()
 {
   int ret = OB_SUCCESS;
+  if (fast_row_number_only_) {
+    clear_evaluated_flag();
+    if (OB_UNLIKELY(iter_end_)) {
+      ret = OB_ITER_END;
+    } else if (OB_FAIL(child_->get_next_row())) {
+      if (OB_ITER_END == ret) {
+        iter_end_ = true;
+        child_iter_end_ = true;
+      }
+    } else {
+      ObExpr *rn_expr = MY_SPEC.wf_infos_.at(0).expr_;
+      ObDatum &datum = rn_expr->locate_datum_for_write(eval_ctx_);
+      datum.set_int(++fast_row_num_);
+      rn_expr->set_evaluated_projected(eval_ctx_);
+    }
+    return ret;
+  }
   bool got_row = false;
   do {
     switch (stat_) {
@@ -3526,6 +3579,49 @@ int ObWindowFunctionOp::output_batch_rows(const int64_t output_row_cnt)
 int ObWindowFunctionOp::inner_get_next_batch(const int64_t max_row_cnt)
 {
   int ret = OB_SUCCESS;
+  if (fast_row_number_only_) {
+    clear_evaluated_flag();
+    if (OB_UNLIKELY(iter_end_)) {
+      brs_.size_ = 0;
+      brs_.end_ = true;
+      return OB_SUCCESS;
+    }
+    const ObBatchRows *child_brs = nullptr;
+    const int64_t batch_cap = MIN(max_row_cnt, MY_SPEC.max_batch_size_);
+    do {
+      if (OB_FAIL(child_->get_next_batch(batch_cap, child_brs))) {
+        break;
+      }
+    } while (0 == child_brs->size_ && !child_brs->end_);
+    if (OB_SUCC(ret)) {
+      brs_.size_ = child_brs->size_;
+      brs_.end_ = child_brs->end_;
+      brs_.all_rows_active_ = child_brs->all_rows_active_;
+      if (child_brs->size_ > 0) {
+        brs_.skip_->deep_copy(*child_brs->skip_, child_brs->size_);
+        ObExpr *rn_expr = MY_SPEC.wf_infos_.at(0).expr_;
+        ObDatum *datums = rn_expr->locate_batch_datums(eval_ctx_);
+        if (child_brs->all_rows_active_) {
+          for (int64_t i = 0; i < child_brs->size_; ++i) {
+            datums[i].set_int(++fast_row_num_);
+          }
+        } else {
+          for (int64_t i = 0; i < child_brs->size_; ++i) {
+            if (!child_brs->skip_->at(i)) {
+              datums[i].set_int(++fast_row_num_);
+            }
+          }
+        }
+        rn_expr->get_eval_info(eval_ctx_).cnt_ = child_brs->size_;
+        rn_expr->set_evaluated_projected(eval_ctx_);
+      }
+      if (brs_.end_) {
+        iter_end_ = true;
+        child_iter_end_ = true;
+      }
+    }
+    return ret;
+  }
   do {
     switch (stat_) {
       case ProcessStatus::PARTIAL: {

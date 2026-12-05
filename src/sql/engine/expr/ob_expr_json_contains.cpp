@@ -410,12 +410,28 @@ int ObExprJsonContains::eval_json_contains_batch(const ObExpr &expr,
       ObString target_bin;
       if (!target_has_lob_header) {
         target_bin = target_datum.get_string();
+        const common::json::BoolResult comparison = common::json::binary_contains_query(
+            rust::Slice<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(target_bin.ptr()), target_bin.length()),
+            *cand_ptr);
+        if (OB_FAIL(apply_bool_result(comparison, false, results[i]))) {
+        } else {
+          eval_flags.set(i);
+        }
       } else if (target_datum.len_ >= static_cast<int32_t>(sizeof(ObLobCommon))
                  && !target_datum.get_lob_data().is_mem_loc_
                  && target_datum.get_lob_data().in_row_) {
         const ObLobCommon &lob = target_datum.get_lob_data();
         target_bin.assign_ptr(lob.get_inrow_data_ptr(),
                               static_cast<int32_t>(lob.get_byte_size(target_datum.len_)));
+        const common::json::BoolResult comparison = common::json::binary_contains_query(
+            rust::Slice<const uint8_t>(
+                reinterpret_cast<const uint8_t *>(target_bin.ptr()), target_bin.length()),
+            *cand_ptr);
+        if (OB_FAIL(apply_bool_result(comparison, false, results[i]))) {
+        } else {
+          eval_flags.set(i);
+        }
       } else {
         ObEvalCtx::TempAllocGuard row_alloc_g(ctx);
         MultimodeAlloctor row_allocator(row_alloc_g.get_allocator());
@@ -424,8 +440,6 @@ int ObExprJsonContains::eval_json_contains_batch(const ObExpr &expr,
                 target_arg->datum_meta_, target_has_lob_header, target_bin))) {
           break;
         }
-      }
-      {
         const common::json::BoolResult comparison = common::json::binary_contains_query(
             rust::Slice<const uint8_t>(
                 reinterpret_cast<const uint8_t *>(target_bin.ptr()), target_bin.length()),

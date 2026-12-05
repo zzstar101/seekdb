@@ -585,7 +585,7 @@ void ObSQLSessionInfo::destroy(bool skip_sys_var)
     }
     // Non-distributed needs it, distributed also needs it, used for cleaning up the global variable values of package
     reset_all_package_state();
-    if (OB_NOT_NULL(iter_cache_)) {
+    if (!skip_sys_var && OB_NOT_NULL(iter_cache_)) {
       data_plane::destroy_iter_cache(get_session_allocator(), iter_cache_);
     }
     if (OB_NOT_NULL(tx_ctx_cache_)) {
@@ -593,6 +593,13 @@ void ObSQLSessionInfo::destroy(bool skip_sys_var)
     }
     reset(skip_sys_var);
     is_inited_ = false;
+  } else if (!skip_sys_var) {
+    // Pooled sessions leave iter_cache_ warm across destroy(true); tear it down
+    // before reset(false) frees block_allocator_ during final destruction.
+    if (OB_NOT_NULL(iter_cache_)) {
+      data_plane::destroy_iter_cache(get_session_allocator(), iter_cache_);
+    }
+    reset(false);
   }
 }
 
@@ -721,6 +728,13 @@ void ObSQLSessionInfo::set_show_warnings_buf(int error_code)
   //    insert it into SESSION warning buffer
   // if no error at all,
   //    clear err.
+  if (OB_SUCCESS == error_code
+      && 0 == warnings_buf_.get_total_warning_count()
+      && 0 == warnings_buf_.get_err_code()
+      && 0 == show_warnings_buf_.get_total_warning_count()
+      && 0 == show_warnings_buf_.get_err_code()) {
+    return;
+  }
   if (OB_SUCCESS != error_code && strlen(warnings_buf_.get_err_msg()) <= 0) {
     warnings_buf_.set_error(ob_errpkt_strerror(error_code), error_code);
   } else if (OB_SUCCESS == error_code) {

@@ -160,6 +160,7 @@ int ObExprOr::eval_or_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
         } else if (true == curr_datum->get_bool()) {
           results[j].set_bool(true);
           my_skip.set(j);
+          ++skip_cnt;
         } else {
           results[j].set_bool(false);
         }
@@ -176,6 +177,7 @@ int ObExprOr::eval_or_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
         } else if (true == curr_datum->get_bool()) {
           results[j].set_bool(true);
           my_skip.set(j);
+          ++skip_cnt;
         } else {
           results[j].set_bool(false);
         }
@@ -199,6 +201,7 @@ int ObExprOr::eval_or_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
           } else if (true == curr_datum->get_bool()) {
             results[j].set_bool(true);
             my_skip.set(j);
+            ++skip_cnt;
           } else {
             //do nothing
           }
@@ -214,6 +217,7 @@ int ObExprOr::eval_or_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
           } else if (true == curr_datum->get_bool()) {
             results[j].set_bool(true);
             my_skip.set(j);
+            ++skip_cnt;
           } else {
             //do nothing
           }

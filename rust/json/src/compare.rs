@@ -124,6 +124,52 @@ pub fn contains_with<C: ScalarComparator>(
     candidate: BinaryValue<'_>,
     scalar: &mut C,
 ) -> Result<bool, OrderError<C::Error>> {
+    let cand_kind = candidate.json_type()?;
+    if !cand_kind.is_container() {
+        let target_kind = target.json_type()?;
+        if !target_kind.is_container() {
+            return equal_with(target, candidate, scalar);
+        }
+        if target_kind == JsonType::Array {
+            let len = target.len()?;
+            let mut has_nested_container = false;
+            if cand_kind.is_string() {
+                let cand_bytes = candidate.string_bytes()?;
+                for idx in 0..len {
+                    let child = target.value(idx)?;
+                    let ck = child.json_type()?;
+                    if ck.is_container() {
+                        has_nested_container = true;
+                        break;
+                    }
+                    match TYPE_COMPARISON[ck as usize][cand_kind as usize] {
+                        0 => {
+                            if child.string_bytes()? == cand_bytes {
+                                return Ok(true);
+                            }
+                        }
+                        2 => return Err(OrderError::UnsupportedTypes),
+                        _ => {}
+                    }
+                }
+            } else {
+                for idx in 0..len {
+                    let child = target.value(idx)?;
+                    let ck = child.json_type()?;
+                    if ck.is_container() {
+                        has_nested_container = true;
+                        break;
+                    }
+                    if equal_with(child, candidate, scalar)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            if !has_nested_container {
+                return Ok(false);
+            }
+        }
+    }
     let mut result = false;
     contains_with_state(target, candidate, &mut result, scalar)?;
     Ok(result)
@@ -355,6 +401,37 @@ pub fn order<C: ScalarComparator>(
     temporal: &mut C,
 ) -> Result<std::cmp::Ordering, OrderError<C::Error>> {
     use std::cmp::Ordering;
+    let a0 = left.json_type()?;
+    let b0 = right.json_type()?;
+    if !a0.is_container() || !b0.is_container() {
+        match TYPE_COMPARISON[a0 as usize][b0 as usize] {
+            -1 => return Ok(Ordering::Less),
+            1 => return Ok(Ordering::Greater),
+            2 => return Err(OrderError::UnsupportedTypes),
+            _ => {}
+        }
+        if is_number(a0) {
+            return crate::decimal::compare_values(left, right).map_err(OrderError::Value);
+        } else if a0.is_string() {
+            return Ok(left.string_bytes()?.cmp(right.string_bytes()?));
+        } else {
+            return match a0 {
+                JsonType::Null => Ok(Ordering::Equal),
+                JsonType::Boolean => Ok(left.boolean()?.cmp(&right.boolean()?)),
+                JsonType::Opaque => {
+                    let kind = left.opaque_field_type()?.cmp(&right.opaque_field_type()?);
+                    if kind != Ordering::Equal {
+                        Ok(kind)
+                    } else {
+                        Ok(left.opaque_bytes()?.cmp(right.opaque_bytes()?))
+                    }
+                }
+                _ => temporal
+                    .compare_temporal(left, right)
+                    .map_err(OrderError::Scalar),
+            };
+        }
+    }
     enum Task<'a, 'b> {
         Pair(BinaryValue<'a>, BinaryValue<'b>, usize),
         Entries(BinaryValue<'a>, BinaryValue<'b>, u64, u64, u64, usize),

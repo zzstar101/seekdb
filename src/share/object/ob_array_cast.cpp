@@ -465,7 +465,10 @@ static bool is_null_const_string(const char* begin, const char* end)
 int ObArrayCastUtils::add_vector_element(const double value, const ObCollectionTypeBase *elem_type, ObIArrayType *dst)
 {
   int ret = OB_SUCCESS;
-  const ObCollectionBasicType *basic_type = dynamic_cast<const ObCollectionBasicType *>(elem_type);
+  const ObCollectionBasicType *basic_type =
+      (OB_NOT_NULL(elem_type) && ObNestedType::OB_BASIC_TYPE == elem_type->type_id_)
+          ? static_cast<const ObCollectionBasicType *>(elem_type)
+          : nullptr;
   if (OB_ISNULL(basic_type)) {
     ret = OB_ERR_ARRAY_TYPE_MISMATCH;
   } else {

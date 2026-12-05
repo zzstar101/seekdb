@@ -81,29 +81,39 @@ int ObConnectResourceMgr::apply_for_server_conn_resource(const ObPrivSet &priv,
                                                          const uint64_t max_connections)
 {
   int ret = OB_SUCCESS;
-  ObLatchWGuard wr_guard(server_res_.rwlock_, ObLatchIds::DEFAULT_MUTEX);
-  server_res_inited_ = true;
-  if (server_res_.cur_connections_ < max_connections
-      || (max_connections == server_res_.cur_connections_
-          && OB_PRIV_HAS_ANY(priv, OB_PRIV_SUPER))) {
-    // A user with SUPER privilege may connect when the server reaches max_connections.
-    server_res_.cur_connections_++;
-  } else {
-    ret = OB_ERR_CON_COUNT_ERROR;
+  const bool has_super = OB_PRIV_HAS_ANY(priv, OB_PRIV_SUPER);
+  ATOMIC_STORE(&server_res_inited_, true);
+  uint64_t cur = ATOMIC_LOAD(&server_res_.cur_connections_);
+  while (true) {
+    if (cur < max_connections || (max_connections == cur && has_super)) {
+      // A user with SUPER privilege may connect when the server reaches max_connections.
+      if (ATOMIC_BCAS(&server_res_.cur_connections_, cur, cur + 1)) {
+        break;
+      }
+      cur = ATOMIC_LOAD(&server_res_.cur_connections_);
+    } else {
+      ret = OB_ERR_CON_COUNT_ERROR;
+      break;
+    }
   }
   return ret;
 }
 
 void ObConnectResourceMgr::release_server_conn_resource()
 {
-  int ret = OB_SUCCESS;
-  ObLatchWGuard wr_guard(server_res_.rwlock_, ObLatchIds::DEFAULT_MUTEX);
-  if (OB_UNLIKELY(!server_res_inited_)) {
-    ret = OB_ENTRY_NOT_EXIST;
-  } else if (OB_UNLIKELY(0 == server_res_.cur_connections_)) {
-    LOG_ERROR("server current connections is zero when releasing resource");
+  if (OB_UNLIKELY(!ATOMIC_LOAD(&server_res_inited_))) {
   } else {
-    server_res_.cur_connections_--;
+    uint64_t cur = ATOMIC_LOAD(&server_res_.cur_connections_);
+    while (true) {
+      if (OB_UNLIKELY(0 == cur)) {
+        LOG_ERROR_RET(OB_ERR_UNEXPECTED, "server current connections is zero when releasing resource");
+        break;
+      }
+      if (ATOMIC_BCAS(&server_res_.cur_connections_, cur, cur - 1)) {
+        break;
+      }
+      cur = ATOMIC_LOAD(&server_res_.cur_connections_);
+    }
   }
 }
 

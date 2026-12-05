@@ -236,15 +236,18 @@ int ObMPConnect::process()
 
     int proc_ret = ret;
     char client_ip_buf[OB_IP_STR_BUFF] = {};
-    if (!get_peer().ip_to_string(client_ip_buf, OB_IP_STR_BUFF)) {
-      LOG_WARN("fail to ip to string");
-      snprintf(client_ip_buf, OB_IP_STR_BUFF, "xxx.xxx.xxx.xxx");
-    }
     char host_name_buf[OB_IP_STR_BUFF] = {};
-    if (NULL != session && !session->get_client_ip().empty()) {
-      session->get_host_name().to_string(host_name_buf, OB_IP_STR_BUFF);
-    } else {
-      snprintf(host_name_buf, OB_IP_STR_BUFF, "xxx.xxx.xxx.xxx");
+    const bool need_conn_log = (OB_FAIL(proc_ret) || OB_LOGGER.need_to_print(OB_LOG_LEVEL_TRACE));
+    if (need_conn_log) {
+      if (!get_peer().ip_to_string(client_ip_buf, OB_IP_STR_BUFF)) {
+        LOG_WARN("fail to ip to string");
+        snprintf(client_ip_buf, OB_IP_STR_BUFF, "xxx.xxx.xxx.xxx");
+      }
+      if (NULL != session && !session->get_client_ip().empty()) {
+        session->get_host_name().to_string(host_name_buf, OB_IP_STR_BUFF);
+      } else {
+        snprintf(host_name_buf, OB_IP_STR_BUFF, "xxx.xxx.xxx.xxx");
+      }
     }
     const ObString host_name(host_name_buf);
     const ObCSProtocolType protoType = conn->get_cs_protocol_type();
@@ -319,10 +322,11 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
 {
   int ret = OB_SUCCESS;
   ObSMConnection *conn = get_conn();
-  ObSchemaGetterGuard schema_guard;
+  ObCachedSchemaGuardInfo &cached_schema_info = session.get_cached_schema_guard_info();
+  ObSchemaGetterGuard &schema_guard = cached_schema_info.get_schema_guard();
   if (OB_ISNULL(gctx_.schema_service_) || OB_ISNULL(conn)) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(gctx_.schema_service_->get_runtime_schema_guard(schema_guard))) {
+  } else if (OB_FAIL(cached_schema_info.refresh_runtime_schema_guard())) {
   } else {
     ObString host_name;
 
@@ -384,10 +388,11 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
         login_info.scramble_str_.assign_ptr(conn->scramble_buf_, static_cast<ObString::obstr_size_t>(sizeof(conn->scramble_buf_)));
         login_info.passwd_ = hsr_.get_auth_response();// Assume client is use mysql_native_password
         bool is_empty_passwd = false;
-        if (OB_FAIL(schema_guard.is_user_empty_passwd(login_info, is_empty_passwd))) {
-        } else if (!is_empty_passwd && // user account with empty password do not need auth switch, same as MySQL 5.7 and 8.x
-                  !hsr_.get_auth_plugin_name().empty() && // client do not use mysql_native_method
-                  hsr_.get_auth_plugin_name().compare(AUTH_PLUGIN_MYSQL_NATIVE_PASSWORD)) {
+        const bool need_check_auth_switch =
+            !hsr_.get_auth_plugin_name().empty()
+            && 0 != hsr_.get_auth_plugin_name().compare(AUTH_PLUGIN_MYSQL_NATIVE_PASSWORD);
+        if (need_check_auth_switch && OB_FAIL(schema_guard.is_user_empty_passwd(login_info, is_empty_passwd))) {
+        } else if (need_check_auth_switch && !is_empty_passwd) {
           // Client is not use mysql_native_password method,
           // but observer only support mysql_native_password in user account's authentication, 
           // so observer need tell client use mysql_native_password method by sending "AuthSwitchRequest"
@@ -494,7 +499,11 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
     }
 
     if (OB_SUCC(ret)) {
-      if (OB_FAIL(check_password_expired(schema_guard, session))) {
+      if (OB_INVALID_ID != session_priv.user_id_) {
+        if (OB_FAIL(ObPrivilegeCheck::check_password_expired_on_connection(
+                session_priv.user_id_, schema_guard, session))) {
+        }
+      } else if (OB_FAIL(check_password_expired(schema_guard, session))) {
       }
     }
 

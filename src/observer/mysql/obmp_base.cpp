@@ -293,7 +293,7 @@ int ObMPBase::free_session()
     ctx.has_inc_active_num_ = conn->has_inc_active_num_;
     if (OB_FAIL(OBSERVER.get_sql_session_mgr().free_session(ctx))) {
     } else {
-      LOG_INFO("free session successfully", K(ctx));
+      LOG_TRACE("free session successfully", K(ctx));
       conn->is_sess_free_.store(true, std::memory_order_release);
     }
   }

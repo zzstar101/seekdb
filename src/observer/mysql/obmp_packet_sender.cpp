@@ -882,14 +882,17 @@ void ObMPPacketSender::disconnect()
     } else {
       ObSMConnection *conn = SQL_REQ_OP.get_sql_session(req_);
       if (conn != NULL) {
-        LOG_WARN_RET(OB_SUCCESS, "server close connection",
-                 "sessid", conn->sessid_,
-                 "stack", lbt());
         sql::ObSQLSessionInfo *session = NULL;
         get_session(session);
         if (OB_ISNULL(session)) {
           LOG_WARN_RET(OB_ERR_UNEXPECTED, "session is null");
+        } else if (NORMAL_QUIT == session->get_disconnect_state()) {
+          // Normal client COM_QUIT: skip stack backtrace/WARN log and preserve NORMAL_QUIT.
+          revert_session(session);
         } else {
+          LOG_WARN_RET(OB_SUCCESS, "server close connection",
+                   "sessid", conn->sessid_,
+                   "stack", lbt());
           // set SERVER_FORCE_DISCONNECT state.
           session->set_disconnect_state(SERVER_FORCE_DISCONNECT);
           revert_session(session);
