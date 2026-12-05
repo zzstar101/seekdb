@@ -17,8 +17,11 @@
 #define USING_LOG_PREFIX SERVER
 
 #include "rust/config.h"
+#include "rust/sql_nio.h"
 #include "observer/ob_server_runtime_access.h"
 #include "lib/stat/ob_diagnostic_info_guard.h"
+#include "lib/statistic_event/ob_stat_event.h"
+#include "rpc/ob_sql_request_operator.h"
 #include "observer/mysql/obmp_query.h"
 #include "sql/engine/ob_physical_plan.h"
 
@@ -724,7 +727,9 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
       return false;
     }
     // Switching autocommit 0 -> 1 inside a transaction must trigger implicit commit on the full SQL path.
-    if (1 == ac_val && (session.get_in_transaction() || OB_NOT_NULL(session.get_tx_desc()))) {
+    if (1 == ac_val
+        && (session.get_in_transaction()
+            || data_plane::tx_desc_in_tx_or_has_extra_state(session.get_tx_desc()))) {
       return false;
     }
     if (!session.is_track_session_info() && session.get_local_autocommit() == (0 != ac_val)) {
@@ -1027,16 +1032,29 @@ int ObMPQuery::process_trans_ctrl_cmd(ObSQLSessionInfo &session,
     bool read_only = session.get_tx_read_only();
     transaction::ObTxParam tx_param;
     TransState trans_state;
-    // End the current transaction before starting a new explicit transaction.
-    if (OB_FAIL(ObSqlTransControl::end_trans_before_cmd_execute(session,
-                                                                need_disconnect,
-                                                                trans_state,
-                                                                stmt_type))) {
+    // Fast-path when not already in a transaction and a clean idle pooled ObTxDesc is attached.
+    bool fast_started = false;
+    if (!session.is_in_transaction()
+        && !session.get_has_temp_table_flag()
+        && !session.has_tx_level_temp_table()
+        && OB_NOT_NULL(session.get_tx_desc())
+        && OB_SUCCESS == ObSqlTransControl::build_tx_param(&session, tx_param, &read_only)
+        && data_plane::tx_desc_try_fast_start_explicit_ro(
+               session.get_tx_desc(), tx_param, session.get_server_sid())) {
+      fast_started = true;
     }
-    if (OB_SUCC(ret) && OB_FAIL(ObSqlTransControl::explicit_start_trans(&session,
-                                                                        tx_param,
-                                                                        need_disconnect,
-                                                                        read_only))) {
+    if (!fast_started) {
+      // End the current transaction before starting a new explicit transaction.
+      if (OB_FAIL(ObSqlTransControl::end_trans_before_cmd_execute(session,
+                                                                  need_disconnect,
+                                                                  trans_state,
+                                                                  stmt_type))) {
+      }
+      if (OB_SUCC(ret) && OB_FAIL(ObSqlTransControl::explicit_start_trans(&session,
+                                                                          tx_param,
+                                                                          need_disconnect,
+                                                                          read_only))) {
+      }
     }
   } else if (stmt_type == stmt::T_END_TRANS) {
     bool need_end_trans_callback = false;
@@ -1615,4 +1633,308 @@ int ObMPQuery::deserialize_com_field_list()
     }
   }
   return ret;
+}
+
+namespace oceanbase {
+namespace observer {
+namespace {
+
+struct TryRecursiveLockGuard
+{
+  explicit TryRecursiveLockGuard(common::ObRecursiveMutex &mu)
+      : mu_(mu), locked_(OB_SUCCESS == mu.trylock())
+  {}
+  ~TryRecursiveLockGuard()
+  {
+    if (locked_) {
+      (void)mu_.unlock();
+    }
+  }
+  bool is_locked() const { return locked_; }
+  void unlock_early()
+  {
+    if (locked_) {
+      locked_ = false;
+      (void)mu_.unlock();
+    }
+  }
+  common::ObRecursiveMutex &mu_;
+  bool locked_;
+};
+
+static void send_inline_ok_and_commit(rpc::ObRequest &req,
+                                      oceanbase::nio::NioConnectionHandle *handle,
+                                      sql::ObSQLSessionInfo &session,
+                                      bool ac,
+                                      uint64_t generation)
+{
+  bool is_no_backslash_escapes = false;
+  IS_NO_BACKSLASH_ESCAPES(session.get_sql_mode(), is_no_backslash_escapes);
+  obmysql::ObServerStatusFlags flags(0);
+  flags.status_flags_.OB_SERVER_STATUS_IN_TRANS =
+      (session.is_server_status_in_transaction() ? 1 : 0);
+  flags.status_flags_.OB_SERVER_STATUS_AUTOCOMMIT = (ac ? 1 : 0);
+  flags.status_flags_.OB_SERVER_MORE_RESULTS_EXISTS = 0;
+  flags.status_flags_.OB_SERVER_STATUS_NO_BACKSLASH_ESCAPES = is_no_backslash_escapes ? 1 : 0;
+  flags.status_flags_.OB_SERVER_STATUS_CURSOR_EXISTS = 0;
+  flags.status_flags_.OB_SERVER_STATUS_LAST_ROW_SENT = 0;
+  flags.status_flags_.OB_SERVER_PS_OUT_PARAMS = 0;
+
+  oceanbase::nio::NioMysqlOkView view = {};
+  view.affected_rows = 0;
+  view.last_insert_id = 0;
+  view.capability_flags = session.get_capability().capability_;
+  view.behavior_flags = 0;
+  view.status_flags = flags.flags_;
+  view.warnings = 0;
+  view.system_vars = nullptr;
+  view.system_var_count = 0;
+
+  int64_t framed_len = 0;
+  if (oceanbase::nio::ResponseStatus::Ok !=
+          oceanbase::nio::response_append_ok(handle, generation, &view, &framed_len)
+      || oceanbase::nio::ResponseStatus::Ok !=
+             oceanbase::nio::response_flush(handle, generation, 1 /*is_final*/)) {
+    (void)SQL_REQ_OP.disconnect_sql_conn(&req, generation);
+    (void)SQL_REQ_OP.finish_sql_request(&req, generation);
+    return;
+  }
+  session.inc_out_bytes(framed_len);
+  EVENT_INC(MYSQL_PACKET_OUT);
+  EVENT_ADD(MYSQL_PACKET_OUT_BYTES, framed_len);
+  (void)SQL_REQ_OP.finish_sql_request(&req, generation);
+}
+
+static void try_update_session_active_time_nonblocking(sql::ObSQLSessionInfo &session)
+{
+  TryRecursiveLockGuard data_guard(session.get_thread_data_lock());
+  if (data_guard.is_locked()) {
+    session.update_last_active_time();
+  }
+}
+
+} // namespace
+} // namespace observer
+} // namespace oceanbase
+
+bool ObMPQuery::try_handle_mysql_request_inline(rpc::ObRequest &req)
+{
+  if (ObRequest::OB_MYSQL != req.get_type()
+      || req.is_retry_on_lock()
+      || req.is_in_connected_phase()) {
+    return false;
+  }
+  ObSMConnection *conn = SQL_REQ_OP.get_sql_session(&req);
+  if (OB_ISNULL(conn)
+      || !conn->is_in_authed_phase()
+      || OB_ISNULL(conn->runtime_)
+      || conn->runtime_->has_stopped()
+      || !conn->is_sess_alloc_.load(std::memory_order_acquire)
+      || conn->is_sess_free_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const ObMySQLRawPacket &pkt =
+      reinterpret_cast<const ObMySQLRawPacket &>(req.get_packet());
+  const obmysql::ObMySQLCmd cmd = pkt.get_cmd();
+  if (obmysql::COM_QUERY != cmd && obmysql::COM_QUIT != cmd) {
+    return false;
+  }
+
+  ObString sql;
+  bool is_fast_start_tx = false;
+  bool is_fast_rollback = false;
+  bool is_fast_set_candidate = false;
+  if (obmysql::COM_QUERY == cmd) {
+    if (ObMySQLCommandLayout::BYTES != pkt.get_command_layout()
+        || OB_SUCCESS != pkt.get_command_field(0, sql)
+        || sql.empty()
+        || sql.length() > 160) {
+      return false;
+    }
+    const char *p = sql.ptr();
+    int32_t len = sql.length();
+    while (len > 0 && (p[0] == ' ' || p[0] == '\t' || p[0] == '\n' || p[0] == '\r')) {
+      ++p;
+      --len;
+    }
+    if (len <= 0) {
+      return false;
+    }
+    const char c0 = p[0];
+    // Ultra-fast 1-byte rejection so SELECT / WITH / INSERT / UPDATE / DELETE
+    // never touch sessinfo_map_ on the sql-nio thread.
+    if (c0 != 's' && c0 != 'S' && c0 != 'r' && c0 != 'R' && c0 != 'b' && c0 != 'B') {
+      return false;
+    }
+    bool is_trans_ctrl = false;
+    stmt::StmtType stmt_type = stmt::T_NONE;
+    if (!ERRSIM_BEGIN_COMMIT_OPT_DISABLE) {
+      check_is_trans_ctrl_cmd(sql, is_trans_ctrl, stmt_type);
+    }
+    if (is_trans_ctrl) {
+      if (stmt::T_START_TRANS == stmt_type) {
+        is_fast_start_tx = true;
+      } else if (stmt::T_END_TRANS == stmt_type) {
+        // Only clean read-only ROLLBACK runs inline; COMMIT stays on worker.
+        int32_t tlen = len;
+        while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t'
+                            || p[tlen - 1] == '\n' || p[tlen - 1] == '\r')) {
+          --tlen;
+        }
+        if (tlen > 0 && p[tlen - 1] == ';') {
+          --tlen;
+          while (tlen > 0 && (p[tlen - 1] == ' ' || p[tlen - 1] == '\t'
+                              || p[tlen - 1] == '\n' || p[tlen - 1] == '\r')) {
+            --tlen;
+          }
+        }
+        if (tlen == 8 && 0 == ObString(tlen, p).case_compare("rollback")) {
+          is_fast_rollback = true;
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    } else if ((c0 == 's' || c0 == 'S') && len >= 12) {
+      is_fast_set_candidate = true;
+    } else {
+      return false;
+    }
+  }
+
+  sql::ObSQLSessionMgr *sess_mgr =
+      ::oceanbase::share::server_service<::oceanbase::sql::ObSQLSessionMgr>();
+  if (OB_ISNULL(sess_mgr)) {
+    return false;
+  }
+  sql::ObSQLSessionInfo *sess = nullptr;
+  if (OB_SUCCESS != sess_mgr->get_session(conn->sessid_, sess) || OB_ISNULL(sess)) {
+    return false;
+  }
+  const uint64_t generation = req.get_nio_request_generation();
+
+  // Handle clean COM_QUIT inline: detach & pool session once without touching
+  // ObSqlSockSession::destroy(), letting Rust's normal on_close finish cleanup.
+  if (obmysql::COM_QUIT == cmd) {
+    bool quit_handled = false;
+    const uint32_t sessid = conn->sessid_;
+    {
+      TryRecursiveLockGuard qguard(sess->get_query_lock());
+      if (qguard.is_locked()
+          && sess->is_valid()
+          && !sess->is_zombie()
+          && !sess->is_mark_killed()
+          && sess->is_clean_for_inline_quit()
+          && !sess->get_trans_result().touches_storage()
+          && !sess->get_trans_result().is_incomplete()) {
+        bool tx_clean = !sess->is_in_transaction();
+        if (!tx_clean && data_plane::tx_desc_try_fast_rollback_clean_ro(sess->get_tx_desc())) {
+          sess->get_trans_result().reset();
+          sess->reset_tx_variable(true);
+          tx_clean = true;
+        }
+        if (tx_clean && !conn->is_sess_free_.exchange(true, std::memory_order_acq_rel)) {
+          sess->set_disconnect_state(NORMAL_QUIT);
+          sess->set_session_state(sql::SESSION_KILLED);
+          (void)sess->on_user_disconnect();
+          // Do NOT call clear_sql_session_info() early: ObBasicSessionInfo::MultiThreadData::reset()
+          // calls it when the final reference on sess drops to 0 (inside del_session_fast -> destroy(true),
+          // or after any concurrent for_each_session/try_check_session holder reverts its ref).
+          qguard.unlock_early();
+          sess_mgr->revert_session(sess);
+          sess = nullptr;
+          (void)sess_mgr->del_session_fast(sessid);
+          (void)SQL_REQ_OP.disconnect_sql_conn(&req, generation);
+          (void)SQL_REQ_OP.finish_sql_request(&req, generation);
+          quit_handled = true;
+        }
+      }
+    }
+    if (OB_NOT_NULL(sess)) {
+      sess_mgr->revert_session(sess);
+    }
+    return quit_handled;
+  }
+
+  // COM_QUERY inline fast-path: SET / clean START TX / clean RO ROLLBACK.
+  // Never access THIS_WORKER, never block, never run ObParser/ObSchemaGetterGuard.
+  // Pre-validate nio_handle and autocommit readability BEFORE mutating any
+  // session or transaction state so fallback to ReqWorker never re-executes an
+  // already-applied mutation.
+  bool handled = false;
+  oceanbase::nio::NioConnectionHandle *nio_handle = SQL_REQ_OP.get_nio_connection_handle(&req);
+  if (OB_NOT_NULL(nio_handle)) {
+    TryRecursiveLockGuard qguard(sess->get_query_lock());
+    bool ac = true;
+    if (qguard.is_locked()
+        && sess->is_valid()
+        && !sess->is_zombie()
+        && !sess->is_mark_killed()
+        && !sess->is_track_session_info()
+        && !sess->get_is_in_retry()
+        && OB_ISNULL(sess->get_log_id_level_map())
+        && !config::enable_record_trace_id()
+        && config::debug_sync_timeout() <= 0
+        && static_cast<int64_t>(pkt.get_clen()) <= sess->get_max_packet_size()
+        && OB_SUCCESS == sess->get_autocommit(ac)) {
+      if (is_fast_set_candidate) {
+        bool fast_executed = false;
+        int fast_set_ret = OB_SUCCESS;
+        if (try_match_fast_set_session_cmd(sql, *sess, fast_executed, fast_set_ret)
+            && fast_executed
+            && OB_SUCCESS == fast_set_ret) {
+          (void)sess->get_autocommit(ac);
+          sess->inc_in_bytes(static_cast<int64_t>(pkt.get_wire_bytes()));
+          sess->set_stmt_type(stmt::T_VARIABLE_SET);
+          sess->reset_warnings_buf();
+          sess->reset_show_warnings_buf();
+          try_update_session_active_time_nonblocking(*sess);
+          send_inline_ok_and_commit(req, nio_handle, *sess, ac, generation);
+          handled = true;
+        }
+      } else if (is_fast_start_tx) {
+        if (!sess->is_in_transaction()
+            && !sess->get_has_temp_table_flag()
+            && !sess->has_tx_level_temp_table()
+            && OB_NOT_NULL(sess->get_tx_desc())) {
+          bool read_only = sess->get_tx_read_only();
+          transaction::ObTxParam tx_param;
+          if (OB_SUCCESS == ObSqlTransControl::build_tx_param(sess, tx_param, &read_only)
+              && data_plane::tx_desc_try_fast_start_explicit_ro(
+                     sess->get_tx_desc(), tx_param, sess->get_server_sid())) {
+            const int64_t now = ObClockGenerator::getClock();
+            sess->inc_in_bytes(static_cast<int64_t>(pkt.get_wire_bytes()));
+            sess->set_stmt_type(stmt::T_START_TRANS);
+            sess->set_curr_trans_start_time(now);
+            sess->set_curr_trans_last_stmt_end_time(now);
+            sess->reset_warnings_buf();
+            sess->reset_show_warnings_buf();
+            try_update_session_active_time_nonblocking(*sess);
+            send_inline_ok_and_commit(req, nio_handle, *sess, ac, generation);
+            handled = true;
+          }
+        }
+      } else if (is_fast_rollback) {
+        if (!sess->get_has_temp_table_flag()
+            && !sess->has_tx_level_temp_table()
+            && !sess->has_ai_task_wakeup_pending()
+            && !sess->get_trans_result().touches_storage()
+            && !sess->get_trans_result().is_incomplete()
+            && data_plane::tx_desc_try_fast_rollback_clean_ro(sess->get_tx_desc())) {
+          sess->get_trans_result().reset();
+          sess->reset_tx_variable(true);
+          sess->inc_in_bytes(static_cast<int64_t>(pkt.get_wire_bytes()));
+          sess->set_stmt_type(stmt::T_END_TRANS);
+          sess->reset_warnings_buf();
+          sess->reset_show_warnings_buf();
+          try_update_session_active_time_nonblocking(*sess);
+          send_inline_ok_and_commit(req, nio_handle, *sess, ac, generation);
+          handled = true;
+        }
+      }
+    }
+  }
+  sess_mgr->revert_session(sess);
+  return handled;
 }

@@ -75,7 +75,8 @@ private:
   void wait_for_work_(const int64_t wait_us, const uint64_t observed_epoch);
   bool is_inited_;
   common::ObThreadCond worker_cond_;
-  uint64_t wakeup_epoch_;
+  std::atomic<uint64_t> wakeup_epoch_;
+  std::atomic<int64_t> waiting_workers_;
   lib::ObMutex claim_mutex_;
   std::atomic<bool> startup_reclaimed_;
   DISALLOW_COPY_AND_ASSIGN(ObAiService);

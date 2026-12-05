@@ -15,6 +15,7 @@
  */
 
 #include "ob_trans_service.h"
+#include "storage/tx/ob_trans_id_service.h"
 #include "share/rc/ob_server_runtime.h"
 #include "ob_tx_ctx.h"
 #include "storage/tx/ob_weak_read_util.h"
@@ -255,11 +256,18 @@ int ObTransService::start_tx(ObTxDesc &tx, const ObTxParam &tx_param)
     ObSpinLockGuard guard(tx.lock_);
     tx.inc_op_sn();
     const bool write_fenced = !share::server_is_write_enabled();
-    if (!write_fenced) {
+    if (!write_fenced
+        && OB_UNLIKELY(OB_ISNULL(trans_id_service_)
+                       || !trans_id_service_->has_preallocated_id())) {
+      // Keep eager tx_id allocation until TransIDService has bootstrapped its
+      // preallocated ID window (e.g. fresh-DB bootstrap where START TRANSACTION
+      // is wrapped by ObQueryRetryCtrl rather than downstream MDS calls).
       ret = tx_desc_mgr_.add(tx);
     } else {
-      // A transaction admitted while the process write gate is fenced never
-      // writes and therefore needs no append-backed transaction ID.
+      // Defer tx_id allocation and ObTxDescMgr map registration until the first
+      // write, savepoint, or lock (create_global_implicit_savepoint_ /
+      // create_explicit_savepoint / get_write_store_ctx). Read-only transactions
+      // need only a snapshot SCN and never insert into ObTxDescMgr::map_.
       tx.flags_.SHADOW_ = false;
     }
     if (OB_FAIL(ret)) {
@@ -688,10 +696,6 @@ int ObTransService::get_read_snapshot(ObTxDesc &tx,
         !tx.snapshot_version_.is_valid()/*version invalid*/) {
       SCN version;
       if (OB_FAIL(sync_acquire_local_snapshot_(tx, expire_ts, version))) {
-      } else if (!tx.is_write_fenced()
-                  && !tx.tx_id_.is_valid()
-                 && OB_FAIL(tx_desc_mgr_.add(tx))) {
-        TRANS_LOG(WARN, "add tx to mgr fail", K(ret), K(tx));
       }
       if (OB_SUCC(ret)) {
         tx.snapshot_version_ = version;
@@ -932,9 +936,8 @@ int ObTransService::create_global_implicit_savepoint_(ObTxDesc &tx,
     tx.inc_op_sn();
     savepoint = tx.inc_and_get_tx_seq(0);
     if (!fenced_read_only
-        && tx.state_ == ObTxDesc::State::IDLE
         && !tx.tx_id_.is_valid()) {
-      if (tx.has_implicit_savepoint()) {
+      if (tx.state_ == ObTxDesc::State::IDLE && tx.has_implicit_savepoint()) {
         ret = OB_TRANS_INVALID_STATE;
         TRANS_LOG(WARN, "has implicit savepoint, but tx_id is invalid", K(ret), K(tx));
       } else if (OB_FAIL(tx_desc_mgr_.add(tx))) {
@@ -1712,6 +1715,30 @@ bool tx_desc_in_tx_or_has_extra_state(const transaction::ObTxDesc *desc)
 bool tx_desc_is_clean(const transaction::ObTxDesc *desc)
 {
   return OB_ISNULL(desc) || desc->is_clean();
+}
+
+bool tx_desc_try_fast_start_explicit_ro(transaction::ObTxDesc *desc,
+                                        const transaction::ObTxParam &tx_param,
+                                        uint32_t session_id)
+{
+  return OB_NOT_NULL(desc) && desc->try_fast_start_explicit_ro(tx_param, session_id);
+}
+
+bool tx_desc_try_fast_rollback_clean_ro(transaction::ObTxDesc *desc)
+{
+  return OB_ISNULL(desc) || desc->try_fast_rollback_clean_ro();
+}
+
+bool tx_desc_try_reset_idle_for_pool(transaction::ObTxDesc *desc)
+{
+  return OB_NOT_NULL(desc) && desc->try_reset_idle_for_pool();
+}
+
+void tx_desc_rebind_idle_session(transaction::ObTxDesc *desc, uint32_t session_id)
+{
+  if (OB_NOT_NULL(desc)) {
+    desc->rebind_idle_session(session_id);
+  }
 }
 
 uint32_t tx_desc_session_id(const transaction::ObTxDesc *desc)

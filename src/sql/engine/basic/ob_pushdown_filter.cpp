@@ -2641,7 +2641,55 @@ int ObFilterExecutorConstructor::apply(
       }
       case AND_FILTER: {
         ret = create_filter_executor<ObAndFilterExecutor, AND_FILTER_EXECUTOR>(filter_tree, filter_executor, op);
-        if (OB_FAIL(ret)) {
+        if (OB_SUCC(ret) && OB_NOT_NULL(filter_executor) && filter_executor->get_child_count() >= 2) {
+          ObPushdownFilterExecutor **children = filter_executor->get_childs();
+          const uint32_t child_cnt = filter_executor->get_child_count();
+          bool has_sample = false;
+          for (uint32_t i = 0; i < child_cnt; ++i) {
+            if (nullptr == children[i] || children[i]->is_sample_node()) {
+              has_sample = true;
+              break;
+            }
+          }
+          if (!has_sample) {
+            auto get_tier = [](const ObPushdownFilterExecutor *c) -> int {
+              if (nullptr == c || PushdownExecutorType::WHITE_FILTER_EXECUTOR != c->get_type()) {
+                return 3;
+              }
+              const ObWhiteFilterExecutor *w = static_cast<const ObWhiteFilterExecutor *>(c);
+              const ObWhiteFilterOperatorType op_type = w->get_op_type();
+              if (op_type < WHITE_OP_EQ || op_type > WHITE_OP_NN) {
+                return 3;
+              }
+              const common::ObIArray<ObExpr *> *cols = w->get_column_exprs();
+              bool fixed = false;
+              if (nullptr != cols && 1 == cols->count() && nullptr != cols->at(0)) {
+                const common::ObObjType t = cols->at(0)->obj_meta_.get_type();
+                fixed = common::ob_is_integer_type(t) || common::ob_is_real_type(t)
+                     || common::ob_is_datetime_tc(t) || common::ob_is_mysql_datetime_tc(t)
+                     || common::ob_is_date_tc(t) || common::ob_is_mysql_date_tc(t)
+                     || common::ob_is_time_tc(t) || common::ob_is_year_tc(t)
+                     || common::ob_is_otimestampe_tc(t);
+              }
+              if (fixed) {
+                return (WHITE_OP_NE == op_type || WHITE_OP_NU == op_type || WHITE_OP_NN == op_type) ? 1 : 0;
+              }
+              return 2;
+            };
+            for (uint32_t i = 1; i < child_cnt; ++i) {
+              ObPushdownFilterExecutor *key = children[i];
+              const int key_tier = get_tier(key);
+              if (key_tier >= 3) {
+                continue;
+              }
+              uint32_t j = i;
+              while (j > 0 && get_tier(children[j - 1]) > key_tier) {
+                children[j] = children[j - 1];
+                --j;
+              }
+              children[j] = key;
+            }
+          }
         }
         break;
       }

@@ -3037,20 +3037,139 @@ fn contains_string_fast_path_respects_type_comparison_matrix() {
     // [OBinary("abc")] vs String("abc") -> compatible (TYPE_COMPARISON == 0) -> Ok(true)
     let o_bin = BinaryDocument::new([20, 3, b'a', b'b', b'c']).unwrap();
     let arr_bin = BinaryDocument::new(binary::serialize_array(&[o_bin.root().unwrap()]).unwrap()).unwrap();
-    assert_eq!(
-        crate::compare::contains_with(arr_bin.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
-        true
+    assert!(
+        crate::compare::contains_with(arr_bin.root().unwrap(), cand_root, &mut no_temporal).unwrap()
     );
 
     // Flat string array + nested array fallback
     let flat = BinaryDocument::new(parse_binary(br#"["x","abc","y"]"#, Default::default()).unwrap()).unwrap();
-    assert_eq!(
-        crate::compare::contains_with(flat.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
-        true
+    assert!(
+        crate::compare::contains_with(flat.root().unwrap(), cand_root, &mut no_temporal).unwrap()
     );
     let nested = BinaryDocument::new(parse_binary(br#"["x",["abc"]]"#, Default::default()).unwrap()).unwrap();
-    assert_eq!(
-        crate::compare::contains_with(nested.root().unwrap(), cand_root, &mut no_temporal).unwrap(),
-        true
+    assert!(
+        crate::compare::contains_with(nested.root().unwrap(), cand_root, &mut no_temporal).unwrap()
     );
+}
+
+#[test]
+fn contains_empty_array_and_any_string_semantics() {
+    let mut no_temporal = |_: crate::BinaryValue<'_>, _: crate::BinaryValue<'_>| -> Result<std::cmp::Ordering, ()> {
+        unreachable!()
+    };
+
+    // Empty array target vs empty array candidate MUST return true (filter_boundaries.test:24)
+    let empty_arr = BinaryDocument::new(parse_binary(br#"[]"#, Default::default()).unwrap()).unwrap();
+    let str_cand = BinaryDocument::new(parse_binary(br#""tag1""#, Default::default()).unwrap()).unwrap();
+    assert!(
+        crate::compare::contains_with(empty_arr.root().unwrap(), empty_arr.root().unwrap(), &mut no_temporal)
+            .unwrap()
+    );
+    assert!(
+        !crate::compare::contains_with(empty_arr.root().unwrap(), str_cand.root().unwrap(), &mut no_temporal)
+            .unwrap()
+    );
+
+    // Multi-candidate OR helper: flat array, unicode, empty array, nested container, scalar, object
+    let c0 = BinaryDocument::new(parse_binary(br#""u:1""#, Default::default()).unwrap()).unwrap();
+    let c1 = BinaryDocument::new(parse_binary(br#""team:alpha""#, Default::default()).unwrap()).unwrap();
+    let c2 = BinaryDocument::new(parse_binary("\"标签:雪\"".as_bytes(), Default::default()).unwrap()).unwrap();
+    let cands = [c0.root().unwrap(), c1.root().unwrap(), c2.root().unwrap()];
+    let cand_bytes = [
+        cands[0].string_bytes().unwrap(),
+        cands[1].string_bytes().unwrap(),
+        cands[2].string_bytes().unwrap(),
+    ];
+
+    assert!(!crate::compare::contains_any_string_with(
+        empty_arr.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    let flat_hit = BinaryDocument::new(
+        parse_binary("[\"other\",\"标签:雪\",\"tail\"]".as_bytes(), Default::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(crate::compare::contains_any_string_with(
+        flat_hit.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    let flat_miss = BinaryDocument::new(
+        parse_binary(br#"["other","nope",123,true,null]"#, Default::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(!crate::compare::contains_any_string_with(
+        flat_miss.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    let nested_hit = BinaryDocument::new(
+        parse_binary(br#"["x",["y",["team:alpha"]]]"#, Default::default()).unwrap(),
+    )
+    .unwrap();
+    assert!(crate::compare::contains_any_string_with(
+        nested_hit.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    let scalar_hit = BinaryDocument::new(parse_binary(br#""team:alpha""#, Default::default()).unwrap()).unwrap();
+    assert!(crate::compare::contains_any_string_with(
+        scalar_hit.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    let obj_target = BinaryDocument::new(parse_binary(br#"{"a":"u:1"}"#, Default::default()).unwrap()).unwrap();
+    assert!(!crate::compare::contains_any_string_with(
+        obj_target.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
+
+    // Exact left-to-right short-circuit vs TYPE_COMPARISON error ordering:
+    // [String("team:alpha"), OInt(1)] with cands=["u:1", "team:alpha"] -> c0 hits OInt -> Err(UnsupportedTypes)
+    let o_int = BinaryDocument::new([18, 1]).unwrap();
+    let arr_c1_then_oint = BinaryDocument::new(
+        binary::serialize_array(&[c1.root().unwrap(), o_int.root().unwrap()]).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::compare::contains_any_string_with(
+            arr_c1_then_oint.root().unwrap(),
+            &cands,
+            &cand_bytes,
+            &mut no_temporal,
+        ),
+        Err(crate::compare::OrderError::UnsupportedTypes)
+    ));
+
+    // [String("u:1"), OInt(1)] with cands=["u:1", "team:alpha"] -> c0 matches BEFORE OInt -> Ok(true)
+    let arr_c0_then_oint = BinaryDocument::new(
+        binary::serialize_array(&[c0.root().unwrap(), o_int.root().unwrap()]).unwrap(),
+    )
+    .unwrap();
+    assert!(crate::compare::contains_any_string_with(
+        arr_c0_then_oint.root().unwrap(),
+        &cands,
+        &cand_bytes,
+        &mut no_temporal,
+    )
+    .unwrap());
 }

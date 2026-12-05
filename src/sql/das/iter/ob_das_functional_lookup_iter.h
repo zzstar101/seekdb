@@ -17,8 +17,11 @@
 #ifndef OBDEV_SRC_SQL_DAS_ITER_OB_DAS_FUNCTIONAL_LOOKUP_ITER_H_
 #define OBDEV_SRC_SQL_DAS_ITER_OB_DAS_FUNCTIONAL_LOOKUP_ITER_H_
 
+#include <stdint.h>
+#include <vector>
 #include "sql/das/iter/ob_das_local_lookup_iter.h"
 #include "sql/das/iter/ob_das_scan_iter.h"
+#include "sql/das/iter/sparse_retrieval/ob_das_text_retrieval_engine.h"
 
 namespace oceanbase
 {
@@ -96,7 +99,16 @@ public:
     : ObDASLocalLookupIter(ObDASIterType::DAS_ITER_FUNC_LOOKUP),
       index_scan_rowsize_(0),
       data_scan_read_rowsize_(0),
-      start_table_scan_(false)
+      start_table_scan_(false),
+      index_table_iter_started_(false),
+      rowkey_doc_cache_hit_(false),
+      cache_populate_eligible_(false),
+      scan_order_overridden_(false),
+      saved_scan_order_(common::ObQueryFlag::Forward),
+      cache_read_pos_(0),
+      cache_pre_state_(),
+      cached_doc_ids_(),
+      populate_doc_ids_()
   {}
   virtual ~ObDASFuncLookupIter() {}
   void set_index_scan_param(storage::ObTableScanParam &scan_param) { static_cast<ObDASScanIter *>(index_table_iter_)->set_scan_param(scan_param);}
@@ -132,10 +144,24 @@ protected:
   virtual int do_index_lookup() override;
   virtual int check_index_lookup() override;
   virtual void reset_lookup_state() override;
+private:
+  int start_or_rescan_index_scan();
+  int get_next_row_from_cache();
+  int get_next_rows_from_cache(int64_t &count, int64_t capacity);
+  void maybe_populate_rowkey_doc_cache();
 protected:
   int64_t index_scan_rowsize_;
   int64_t data_scan_read_rowsize_;
   bool start_table_scan_;
+  bool index_table_iter_started_;
+  bool rowkey_doc_cache_hit_;
+  bool cache_populate_eligible_;
+  bool scan_order_overridden_;
+  common::ObQueryFlag::ScanOrder saved_scan_order_;
+  int64_t cache_read_pos_;
+  ObDASRowkeyDocCacheState cache_pre_state_;
+  std::vector<uint64_t> cached_doc_ids_;
+  std::vector<uint64_t> populate_doc_ids_;
 };
 
 }  // namespace sql

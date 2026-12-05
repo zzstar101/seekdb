@@ -29,6 +29,7 @@
 #include "storage/vector_type/ob_vector_common_util.h"
 #include "observer/vector_index/ob_vector_index_async_task.h"
 #include "observer/vector_index/ob_vector_index_async_task_util.h"
+#include "observer/vector_index/ob_vid_rowkey_cache.h"
 #include "query/vector/ob_vector_index_cache.h"
 #include "query/vector/ob_vector_index_service.h"
 #include "storage/api/storage/vector/ob_i_vector_index_runtime.h"
@@ -143,6 +144,7 @@ public:
   void release_all_adapters();
   bool is_leader() const { return is_leader_; }
   void set_leader(bool is_leader) { is_leader_ = is_leader; }
+  void set_vector_index_service(ObPluginVectorIndexService *svc) { vector_index_service_ = svc; }
 
   int get_adapter_inst_guard(ObTabletID tablet_id, ObPluginVectorIndexAdapterGuard &adpt_guard);
   int get_adapter_inst_guard_in_lock(ObTabletID tablet_id, ObPluginVectorIndexAdapterGuard &adpt_guard);
@@ -430,6 +432,35 @@ public:
   int query_need_refresh_memdata(
       ObPluginVectorIndexAdaptor *adapter,
       const common::ObLobReadOptions &lob_read_options) override;
+  int batch_lookup_rowkeys_by_vids(
+      const common::ObTabletID &vid_rowkey_tablet_id,
+      const common::ObTabletID &rowkey_vid_tablet_id,
+      const uint64_t vid_rowkey_table_id,
+      const int64_t schema_version,
+      const share::SCN &query_scn,
+      const transaction::ObTxDesc *tx_desc,
+      const int64_t main_rowkey_cnt,
+      const int64_t *vids,
+      const int64_t count,
+      common::ObIAllocator &allocator,
+      common::ObRowkey **out_rowkeys,
+      bool &cache_hit) override;
+  int batch_lookup_vids_by_rowkeys(
+      const common::ObTabletID &vid_rowkey_tablet_id,
+      const common::ObTabletID &rowkey_vid_tablet_id,
+      const uint64_t vid_rowkey_table_id,
+      const int64_t schema_version,
+      const share::SCN &query_scn,
+      const transaction::ObTxDesc *tx_desc,
+      const int64_t main_rowkey_cnt,
+      const common::ObRowkey *const *rowkeys,
+      const int64_t count,
+      int64_t *out_vids,
+      bool &cache_hit) override;
+  void evict_vid_rowkey_cache_by_tablet(const common::ObTabletID &tablet_id)
+  {
+    vid_rowkey_cache_mgr_.evict_by_tablet_id(tablet_id);
+  }
   common::ObILobReadService *get_lob_read_service() const
   {
     return lob_read_service_;
@@ -468,6 +499,7 @@ private:
   ObVecIndexAsyncTaskHandler vec_async_task_handle_;
   ObKmeansBuildTaskHandler kmeans_build_task_handler_;
   ObEmbeddingTaskHandler embedding_task_handler_;
+  ObVidRowkeyCacheMgr vid_rowkey_cache_mgr_;
 
 public:
   volatile bool stop_flag_;

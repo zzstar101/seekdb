@@ -48,6 +48,12 @@ class ObDASCacheLookupIter : public ObDASLocalLookupIter
 {
 public:
 
+  struct FlatScalarCell
+  {
+    uint32_t pack_;
+    uint64_t val_;
+  };
+
   struct IndexProjRowStore
   {
   public:
@@ -57,7 +63,9 @@ public:
         saved_size_(0),
         cur_idx_(OB_INVALID_INDEX),
         store_rows_(nullptr),
+        flat_cells_(nullptr),
         index_scan_proj_exprs_(),
+        use_flat_store_(false),
         iter_end_(false)
     {}
 
@@ -82,7 +90,9 @@ public:
     int64_t saved_size_;
     int64_t cur_idx_;
     ObChunkDatumStore::LastStoredRow *store_rows_;
+    FlatScalarCell *flat_cells_;
     ExprFixedArray index_scan_proj_exprs_;
+    bool use_flat_store_;
     bool iter_end_;
   };
 

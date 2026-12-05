@@ -15,6 +15,7 @@
  */
 
 #include "share/ob_server_struct.h"
+#include "share/rc/ob_server_runtime.h"
 #include "ob_trans_define_v4.h"
 #include "ob_trans_functor.h"
 #include "lib/allocator/ob_malloc.h"
@@ -1578,7 +1579,9 @@ int ObTxDescMgr::remove(ObTxDesc &tx)
   int ret = OB_SUCCESS;
   ObTransID tx_id = tx.get_tx_id();
   OV(inited_, OB_NOT_INIT);
-  OX(map_.del(tx_id, &tx));
+  if (OB_SUCC(ret) && tx_id.is_valid()) {
+    OX(map_.del(tx_id, &tx));
+  }
   OX(tx.flags_.SHADOW_ = true);
   return ret;
 }
@@ -1644,11 +1647,11 @@ int ObTxDesc::clear_state_for_autocommit_retry()
   ObSpinLockGuard guard(lock_);
   if (tx_id_.is_valid()) {
     savepoints_.reset();
-    if (with_tx_snapshot()) {
-      snapshot_version_.reset();
-      snapshot_scn_.reset();
-      snapshot_uncertain_bound_ = 0;
-    }
+  }
+  if (with_tx_snapshot()) {
+    snapshot_version_.reset();
+    snapshot_scn_.reset();
+    snapshot_uncertain_bound_ = 0;
   }
   return OB_SUCCESS;
 }
@@ -1663,6 +1666,103 @@ bool ObTxDesc::is_write_state_without_valid_write() const
   return !has_write_state_
          || write_state_.is_clean()
          || write_state_.is_without_valid_write();
+}
+
+bool ObTxDesc::try_fast_start_explicit_ro(const ObTxParam &tx_param, uint32_t session_id)
+{
+  if (!tx_param.is_valid()) {
+    return false;
+  }
+  ObSpinLockGuard guard(lock_);
+  if (state_ != State::IDLE
+      || tx_id_.is_valid()
+      || has_write_state()
+      || !savepoints_.empty()
+      || with_temporary_table()
+      || flags_.RELEASED_
+      || flags_.BLOCK_) {
+    return false;
+  }
+  const bool write_fenced = !share::server_is_write_enabled();
+  sess_id_ = session_id;
+  inc_op_sn();
+  flags_.SHADOW_ = false;
+  access_mode_ = write_fenced ? ObTxAccessMode::RD_ONLY : tx_param.access_mode_;
+  flags_.WRITE_FENCED_ = write_fenced;
+  isolation_ = tx_param.isolation_;
+  active_ts_ = ObClockGenerator::getClock();
+  timeout_us_ = tx_param.timeout_us_;
+  lock_timeout_us_ = tx_param.lock_timeout_us_;
+  expire_ts_ = get_expire_ts();
+  snapshot_version_.reset();
+  snapshot_scn_.reset();
+  snapshot_uncertain_bound_ = 0;
+  active_scn_ = get_tx_seq();
+  state_ = State::ACTIVE;
+  flags_.EXPLICIT_ = true;
+  state_change_flags_.mark_all();
+  return true;
+}
+
+bool ObTxDesc::try_fast_rollback_clean_ro()
+{
+  ObSpinLockGuard guard(lock_);
+  if (has_write_state()
+      || !savepoints_.empty()
+      || with_temporary_table()
+      || flags_.RELEASED_
+      || flags_.BLOCK_
+      || tx_id_.is_valid()
+      || (state_ != State::IDLE && state_ != State::ACTIVE)) {
+    return false;
+  }
+  min_implicit_savepoint_.reset();
+  snapshot_version_.reset();
+  snapshot_scn_.reset();
+  snapshot_uncertain_bound_ = 0;
+  (void)switch_to_idle();
+  if (get_tlog().count() > 32) {
+    get_tlog().set_count(0);
+  }
+  return true;
+}
+
+bool ObTxDesc::try_reset_idle_for_pool()
+{
+  ObSpinLockGuard guard(lock_);
+  if (state_ != State::IDLE
+      || tx_id_.is_valid()
+      || has_write_state()
+      || !savepoints_.empty()
+      || with_temporary_table()
+      || flags_.RELEASED_
+      || flags_.BLOCK_
+      || flags_.SHADOW_
+      || get_ref() != 1) {
+    return false;
+  }
+  min_implicit_savepoint_.reset();
+  snapshot_version_.reset();
+  snapshot_scn_.reset();
+  snapshot_uncertain_bound_ = 0;
+  (void)switch_to_idle();
+  sess_id_ = 0;
+  if (get_tlog().count() > 32) {
+    get_tlog().set_count(0);
+  }
+  return true;
+}
+
+void ObTxDesc::rebind_idle_session(uint32_t session_id)
+{
+  ObSpinLockGuard guard(lock_);
+  sess_id_ = session_id;
+  alloc_ts_ = ObClockGenerator::getClock();
+  op_sn_ = 1;
+  seq_base_ = common::ObSequence::get_max_seq_no() - 1;
+  snapshot_version_.reset();
+  snapshot_scn_.reset();
+  snapshot_uncertain_bound_ = 0;
 }
 } // transaction
 } // oceanbase

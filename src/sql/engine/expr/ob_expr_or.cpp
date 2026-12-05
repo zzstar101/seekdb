@@ -24,6 +24,17 @@ using namespace common;
 namespace sql
 {
 
+int eval_json_contains_or_run_batch(const ObExpr *const *children,
+                                    int64_t child_cnt,
+                                    bool is_first_in_or,
+                                    ObEvalCtx &ctx,
+                                    ObBitVector &my_skip,
+                                    int64_t batch_size,
+                                    ObDatum *results,
+                                    ObBitVector &eval_flags,
+                                    int64_t &skip_cnt,
+                                    bool &fused);
+
 ObExprOr::ObExprOr(ObIAllocator &alloc)
     : ObLogicalExprOperator(alloc, T_OP_OR, N_OR, PARAM_NUM_UNKNOWN, NOT_ROW_DIMENSION)
 {
@@ -139,126 +150,100 @@ int ObExprOr::eval_or_batch_exprN(const ObExpr &expr, ObEvalCtx &ctx,
     const int64_t real_param = batch_size - my_skip.accumulate_bit_cnt(batch_size);
     int64_t skip_cnt = 0; // record the number of skips in a batch, all parameters are skipped to end
 
-    /*To omit the initialization of results and reduce writes to my_skip, the evaluation is divided into 3 segments
-    *args_[first] needs to set eval flags, set initial value, set skip to true
-    *args_[middle] needs to set a non-false result, set skip to true
-    *args_[last] only needs to set a non-false result*/
+    for (int64_t arg_idx = 0; OB_SUCC(ret) && arg_idx < expr.arg_cnt_ && skip_cnt < real_param; ) {
+      const bool is_first = (0 == arg_idx);
+      const ObExpr *cur_arg = expr.args_[arg_idx];
+      // General-purpose fusion for contiguous JSON_CONTAINS(same_json_col, const_str) OR chains:
+      // decodes each row's binary JSON array once instead of K times while preserving exact
+      // SQL 3-valued logic and left-to-right error semantics.
+      if (arg_idx + 1 < expr.arg_cnt_
+          && OB_NOT_NULL(cur_arg)
+          && T_FUN_SYS_JSON_CONTAINS == cur_arg->type_
+          && 2 == cur_arg->arg_cnt_
+          && OB_NOT_NULL(cur_arg->args_[0])
+          && ObJsonType == cur_arg->args_[0]->datum_meta_.type_
+          && OB_NOT_NULL(cur_arg->args_[1])
+          && cur_arg->args_[1]->is_const_expr()) {
+        int64_t run_end = arg_idx + 1;
+        const ObExpr *shared_target = cur_arg->args_[0];
+        while (run_end < expr.arg_cnt_
+               && (run_end - arg_idx) < 32
+               && OB_NOT_NULL(expr.args_[run_end])
+               && T_FUN_SYS_JSON_CONTAINS == expr.args_[run_end]->type_
+               && 2 == expr.args_[run_end]->arg_cnt_
+               && expr.args_[run_end]->args_[0] == shared_target
+               && OB_NOT_NULL(expr.args_[run_end]->args_[1])
+               && expr.args_[run_end]->args_[1]->is_const_expr()) {
+          ++run_end;
+        }
+        if (run_end - arg_idx >= 2) {
+          bool fused = false;
+          if (OB_FAIL(eval_json_contains_or_run_batch(
+                  &expr.args_[arg_idx],
+                  run_end - arg_idx,
+                  is_first,
+                  ctx,
+                  my_skip,
+                  batch_size,
+                  results,
+                  eval_flags,
+                  skip_cnt,
+                  fused))) {
+            break;
+          } else if (fused) {
+            arg_idx = run_end;
+            continue;
+          }
+        }
+      }
 
-    //eval first
-    if (real_param == skip_cnt) {
-    } else if (OB_FAIL(expr.args_[0]->eval_batch(ctx, my_skip, batch_size))) {
-    } else if (expr.args_[0]->is_batch_result()) {
-      ObDatum *curr_datum  = nullptr;
-      ObDatum *datum_array = expr.args_[0]->locate_batch_datums(ctx);
-      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-        if (my_skip.at(j)) {
-          continue;
-        }
-        curr_datum = &datum_array[j];
-        if (curr_datum->is_null()) {
-          results[j].set_null();
-        } else if (true == curr_datum->get_bool()) {
-          results[j].set_bool(true);
-          my_skip.set(j);
-          ++skip_cnt;
-        } else {
-          results[j].set_bool(false);
-        }
-        eval_flags.set(j);
-      }
-    } else {
-      ObDatum *curr_datum = &expr.args_[0]->locate_expr_datum(ctx);
-      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-        if (my_skip.at(j)) {
-          continue;
-        }
-        if (curr_datum->is_null()) {
-          results[j].set_null();
-        } else if (true == curr_datum->get_bool()) {
-          results[j].set_bool(true);
-          my_skip.set(j);
-          ++skip_cnt;
-        } else {
-          results[j].set_bool(false);
-        }
-        eval_flags.set(j);
-      }
-    }
-    //eval middle
-    int64_t arg_idx = 1;
-    for (; OB_SUCC(ret) && arg_idx < expr.arg_cnt_ - 1 && skip_cnt < real_param; ++arg_idx) {
+      const bool is_last = (arg_idx == expr.arg_cnt_ - 1);
       if (OB_FAIL(expr.args_[arg_idx]->eval_batch(ctx, my_skip, batch_size))) {
       } else if (expr.args_[arg_idx]->is_batch_result()) {
-        ObDatum *curr_datum = nullptr;
         ObDatum *datum_array = expr.args_[arg_idx]->locate_batch_datums(ctx);
-        for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
+        for (int64_t j = 0; j < batch_size; ++j) {
           if (my_skip.at(j)) {
             continue;
           }
-          curr_datum = &datum_array[j];
-          if (curr_datum->is_null()) {
+          const ObDatum &curr_datum = datum_array[j];
+          if (curr_datum.is_null()) {
             results[j].set_null();
-          } else if (true == curr_datum->get_bool()) {
+          } else if (true == curr_datum.get_bool()) {
             results[j].set_bool(true);
-            my_skip.set(j);
-            ++skip_cnt;
-          } else {
-            //do nothing
+            if (!is_last) {
+              my_skip.set(j);
+              ++skip_cnt;
+            }
+          } else if (is_first) {
+            results[j].set_bool(false);
+          }
+          if (is_first) {
+            eval_flags.set(j);
           }
         }
       } else {
-        ObDatum *curr_datum = &expr.args_[arg_idx]->locate_expr_datum(ctx);
-        for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
+        const ObDatum &curr_datum = expr.args_[arg_idx]->locate_expr_datum(ctx);
+        for (int64_t j = 0; j < batch_size; ++j) {
           if (my_skip.at(j)) {
             continue;
           }
-          if (curr_datum->is_null()) {
+          if (curr_datum.is_null()) {
             results[j].set_null();
-          } else if (true == curr_datum->get_bool()) {
+          } else if (true == curr_datum.get_bool()) {
             results[j].set_bool(true);
-            my_skip.set(j);
-            ++skip_cnt;
-          } else {
-            //do nothing
+            if (!is_last) {
+              my_skip.set(j);
+              ++skip_cnt;
+            }
+          } else if (is_first) {
+            results[j].set_bool(false);
+          }
+          if (is_first) {
+            eval_flags.set(j);
           }
         }
       }
-    }
-
-    //eval last
-    if (OB_FAIL(ret)) {
-    } else if (real_param == skip_cnt) {
-    } else if (OB_FAIL(expr.args_[arg_idx]->eval_batch(ctx, my_skip, batch_size))) {
-    } else if (expr.args_[arg_idx]->is_batch_result()) {
-      ObDatum *curr_datum  = nullptr;
-      ObDatum *datum_array = expr.args_[arg_idx]->locate_batch_datums(ctx);
-      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-        if (my_skip.at(j)) {
-          continue;
-        }
-        curr_datum = &datum_array[j];
-        if (curr_datum->is_null()) {
-          results[j].set_null();
-        } else if (true == curr_datum->get_bool()) {
-          results[j].set_bool(true);
-        } else {
-          //do nothing
-        }
-      }
-    } else {
-      ObDatum *curr_datum = &expr.args_[arg_idx]->locate_expr_datum(ctx);
-      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-        if (my_skip.at(j)) {
-          continue;
-        }
-        if (curr_datum->is_null()) {
-          results[j].set_null();
-        } else if (true == curr_datum->get_bool()) {
-          results[j].set_bool(true);
-        } else {
-          //do nothing
-        }
-      }
+      ++arg_idx;
     }
   }
   return ret;

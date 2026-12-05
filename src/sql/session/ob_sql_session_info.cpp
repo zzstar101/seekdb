@@ -201,6 +201,9 @@ int ObSQLSessionInfo::init(uint32_t sessid,
     if (OB_ISNULL(iter_cache_)) {
       iter_cache_ = data_plane::create_iter_cache(get_session_allocator());
     }
+    if (is_acquire_from_pool() && OB_NOT_NULL(tx_desc_)) {
+      data_plane::tx_desc_rebind_idle_session(tx_desc_, sessid);
+    }
   }
   if (OB_FAIL(ret)) {
     package_state_map_.clear();
@@ -291,7 +294,9 @@ void ObSQLSessionInfo::reset(bool skip_sys_var)
     }
     inner_conn_ = NULL;
     session_stat_.reset();
-    cached_schema_guard_info_.reset();
+    if (!skip_sys_var) {
+      cached_schema_guard_info_.reset();
+    }
     enable_role_array_.reset();
     in_definer_named_proc_ = false;
     priv_user_id_ = OB_INVALID_ID;
@@ -310,10 +315,18 @@ void ObSQLSessionInfo::reset(bool skip_sys_var)
     audit_filter_name_.reset();
     {
       auto reset_login_str = [&](ObString &s) {
-        if (OB_NOT_NULL(s.ptr())) {
-          get_session_allocator().free(s.ptr());
+        if (skip_sys_var) {
+          if (OB_NOT_NULL(s.ptr())) {
+            s.set_length(0);
+          } else {
+            s.reset();
+          }
+        } else {
+          if (OB_NOT_NULL(s.ptr())) {
+            get_session_allocator().free(s.ptr());
+          }
+          s.reset();
         }
-        s.reset();
       };
       reset_login_str(login_info_.runtime_name_);
       reset_login_str(login_info_.user_name_);
@@ -594,12 +607,26 @@ void ObSQLSessionInfo::destroy(bool skip_sys_var)
     reset(skip_sys_var);
     is_inited_ = false;
   } else if (!skip_sys_var) {
-    // Pooled sessions leave iter_cache_ warm across destroy(true); tear it down
-    // before reset(false) frees block_allocator_ during final destruction.
+    // Pooled sessions leave iter_cache_, cached_schema_guard_info_, login_info_
+    // buffers, and clean idle tx_desc_ warm across destroy(true); tear them all
+    // down before reset(false) frees block_allocator_ during final destruction.
+    cached_schema_guard_info_.reset();
     if (OB_NOT_NULL(iter_cache_)) {
       data_plane::destroy_iter_cache(get_session_allocator(), iter_cache_);
     }
-    reset(false);
+    auto free_login_str = [&](ObString &s) {
+      if (OB_NOT_NULL(s.ptr())) {
+        get_session_allocator().free(s.ptr());
+      }
+      s.reset();
+    };
+    free_login_str(login_info_.runtime_name_);
+    free_login_str(login_info_.user_name_);
+    free_login_str(login_info_.client_ip_);
+    free_login_str(login_info_.passwd_);
+    free_login_str(login_info_.db_);
+    free_login_str(login_info_.scramble_str_);
+    ObBasicSessionInfo::reset(false);
   }
 }
 

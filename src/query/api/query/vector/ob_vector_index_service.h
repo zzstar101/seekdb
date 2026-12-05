@@ -17,11 +17,17 @@
 #ifndef OCEANBASE_QUERY_VECTOR_INDEX_SERVICE_H_
 #define OCEANBASE_QUERY_VECTOR_INDEX_SERVICE_H_
 
+#include "common/rowkey/ob_rowkey.h"
 #include "query/vector/ob_vector_index_adaptor.h"
 #include "query/vector/ob_vector_index_cache.h"
+#include "share/scn.h"
 
 namespace oceanbase
 {
+namespace transaction
+{
+class ObTxDesc;
+} // namespace transaction
 namespace query
 {
 
@@ -57,6 +63,47 @@ public:
   virtual int query_need_refresh_memdata(
       share::ObPluginVectorIndexAdaptor *adapter,
       const common::ObLobReadOptions &lob_read_options) = 0;
+
+  virtual int batch_lookup_rowkeys_by_vids(
+      const common::ObTabletID &vid_rowkey_tablet_id,
+      const common::ObTabletID &rowkey_vid_tablet_id,
+      const uint64_t vid_rowkey_table_id,
+      const int64_t schema_version,
+      const share::SCN &query_scn,
+      const transaction::ObTxDesc *tx_desc,
+      const int64_t main_rowkey_cnt,
+      const int64_t *vids,
+      const int64_t count,
+      common::ObIAllocator &allocator,
+      common::ObRowkey **out_rowkeys,
+      bool &cache_hit)
+  {
+    UNUSEDx(vid_rowkey_tablet_id, rowkey_vid_tablet_id, vid_rowkey_table_id,
+            schema_version, query_scn, tx_desc, main_rowkey_cnt, vids, count,
+            allocator, out_rowkeys);
+    cache_hit = false;
+    return common::OB_SUCCESS;
+  }
+
+  virtual int batch_lookup_vids_by_rowkeys(
+      const common::ObTabletID &vid_rowkey_tablet_id,
+      const common::ObTabletID &rowkey_vid_tablet_id,
+      const uint64_t vid_rowkey_table_id,
+      const int64_t schema_version,
+      const share::SCN &query_scn,
+      const transaction::ObTxDesc *tx_desc,
+      const int64_t main_rowkey_cnt,
+      const common::ObRowkey *const *rowkeys,
+      const int64_t count,
+      int64_t *out_vids,
+      bool &cache_hit)
+  {
+    UNUSEDx(vid_rowkey_tablet_id, rowkey_vid_tablet_id, vid_rowkey_table_id,
+            schema_version, query_scn, tx_desc, main_rowkey_cnt, rowkeys, count,
+            out_vids);
+    cache_hit = false;
+    return common::OB_SUCCESS;
+  }
 };
 
 } // namespace query

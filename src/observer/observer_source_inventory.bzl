@@ -163,6 +163,7 @@ OBSERVER_UNITY_GROUPS = [
             "src/observer/vector_index/ob_vector_index_sched_job_utils.cpp",
             "src/observer/vector_index/ob_vector_index_util.cpp",
             "src/observer/vector_index/ob_vector_refresh_transaction.cpp",
+            "src/observer/vector_index/ob_vid_rowkey_cache.cpp",
         ],
     ),
     struct(

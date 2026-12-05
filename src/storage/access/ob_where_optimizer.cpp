@@ -48,6 +48,7 @@ int ObWhereOptimizer::init(
     reorder_filter_times_ = 0;
     reorder_filter_interval_ = 1;
     disable_bypass_ = false;
+    static_reorder_and_filters(filter);
     judge_filter_whether_enable_reorder(filter);
     is_inited_ = true;
   }
@@ -89,6 +90,87 @@ int ObWhereOptimizer::analyze(bool &reordered)
   return ret;
 }
 
+int ObWhereOptimizer::get_static_and_child_tier(const sql::ObPushdownFilterExecutor *child)
+{
+  // Tier 0: selective fixed-width scalar pure WHITE_FILTER (EQ/LT/LE/GT/GE/BT/IN)
+  // Tier 1: fixed-width scalar pure WHITE_FILTER (NE/IS_NULL/IS_NOT_NULL)
+  // Tier 2: variable-width/string/LOB pure WHITE_FILTER
+  // Tier 3: BLACK_FILTER, OR, AND, DYNAMIC, SEMISTRUCT, SAMPLE, EXTERNAL (never reordered relative to each other)
+  int tier = 3;
+  if (nullptr != child && sql::PushdownExecutorType::WHITE_FILTER_EXECUTOR == child->get_type()) {
+    const sql::ObWhiteFilterExecutor *white = static_cast<const sql::ObWhiteFilterExecutor *>(child);
+    const sql::ObWhiteFilterOperatorType op = white->get_op_type();
+    if (op >= sql::WHITE_OP_EQ && op <= sql::WHITE_OP_NN) {
+      const common::ObIArray<sql::ObExpr *> *col_exprs = white->get_column_exprs();
+      bool is_fixed_width = false;
+      if (nullptr != col_exprs && 1 == col_exprs->count() && nullptr != col_exprs->at(0)) {
+        const common::ObObjType t = col_exprs->at(0)->obj_meta_.get_type();
+        is_fixed_width = common::ob_is_integer_type(t)
+                      || common::ob_is_real_type(t)
+                      || common::ob_is_datetime_tc(t)
+                      || common::ob_is_mysql_datetime_tc(t)
+                      || common::ob_is_date_tc(t)
+                      || common::ob_is_mysql_date_tc(t)
+                      || common::ob_is_time_tc(t)
+                      || common::ob_is_year_tc(t)
+                      || common::ob_is_otimestampe_tc(t);
+      }
+      if (is_fixed_width) {
+        tier = (sql::WHITE_OP_NE == op || sql::WHITE_OP_NU == op || sql::WHITE_OP_NN == op) ? 1 : 0;
+      } else {
+        tier = 2;
+      }
+    }
+  }
+  return tier;
+}
+
+void ObWhereOptimizer::static_reorder_and_filters(sql::ObPushdownFilterExecutor *filter)
+{
+  if (nullptr == filter || !filter->is_logic_op_node()) {
+    return;
+  }
+  sql::ObPushdownFilterExecutor **children = filter->get_childs();
+  const uint32_t child_cnt = filter->get_child_count();
+  if (nullptr == children) {
+    return;
+  }
+  for (uint32_t i = 0; i < child_cnt; ++i) {
+    if (nullptr != children[i] && children[i]->is_logic_op_node()) {
+      static_reorder_and_filters(children[i]);
+    }
+  }
+  if (!filter->is_logic_and_node() || child_cnt < 2) {
+    return;
+  }
+  bool has_sample = false;
+  for (uint32_t i = 0; i < child_cnt; ++i) {
+    if (nullptr == children[i] || children[i]->is_sample_node()) {
+      has_sample = true;
+      break;
+    }
+  }
+  if (has_sample) {
+    return;
+  }
+  // Stable insertion sort by tier: hoists provably error-free WHITE_FILTER_EXECUTORs
+  // ahead of BLACK_FILTER/OR/etc. while strictly preserving relative order within each tier
+  // (especially among all Tier-3 BLACK_FILTER and OR children).
+  for (uint32_t i = 1; i < child_cnt; ++i) {
+    sql::ObPushdownFilterExecutor *key = children[i];
+    const int key_tier = get_static_and_child_tier(key);
+    if (key_tier >= 3) {
+      continue;
+    }
+    uint32_t j = i;
+    while (j > 0 && get_static_and_child_tier(children[j - 1]) > key_tier) {
+      children[j] = children[j - 1];
+      --j;
+    }
+    children[j] = key;
+  }
+}
+
 int ObWhereOptimizer::analyze_impl(sql::ObPushdownFilterExecutor &filter, bool &reordered)
 {
   int ret = OB_SUCCESS;
@@ -96,26 +178,38 @@ int ObWhereOptimizer::analyze_impl(sql::ObPushdownFilterExecutor &filter, bool &
   const int64_t child_cnt = filter.get_child_count();
 
   if (filter.is_enable_reorder()) {
-    if (OB_FAIL(filter_conditions_.prepare_allocate(child_cnt))) {
+    // Only dynamically reorder the contiguous prefix of pure WHITE_FILTER_EXECUTORs
+    // (never swapping BLACK_FILTER or OR nodes past guarding predicates).
+    int64_t sortable_cnt = 0;
+    if (filter.is_logic_and_node()) {
+      while (sortable_cnt < child_cnt && get_static_and_child_tier(children[sortable_cnt]) < 3) {
+        ++sortable_cnt;
+      }
     } else {
-      for (int64_t i = 0; i < child_cnt; ++i) {
-        filter_conditions_.at(i).idx_ = i;
-        collect_filter_info(*children[i], filter_conditions_.at(i));
-      }
+      sortable_cnt = child_cnt;
+    }
+    if (sortable_cnt >= 2) {
+      if (OB_FAIL(filter_conditions_.prepare_allocate(sortable_cnt))) {
+      } else {
+        for (int64_t i = 0; i < sortable_cnt; ++i) {
+          filter_conditions_.at(i).idx_ = i;
+          collect_filter_info(*children[i], filter_conditions_.at(i));
+        }
 
-      lib::ob_sort(&filter_conditions_.at(0), &filter_conditions_.at(0) + child_cnt);
-      bool need_reorder = false;
-      for (int64_t i = 0; i < child_cnt; ++i) {
-        if (i != filter_conditions_.at(i).idx_) {
-          need_reorder = true;
-          break;
+        lib::ob_sort(&filter_conditions_.at(0), &filter_conditions_.at(0) + sortable_cnt);
+        bool need_reorder = false;
+        for (int64_t i = 0; i < sortable_cnt; ++i) {
+          if (i != filter_conditions_.at(i).idx_) {
+            need_reorder = true;
+            break;
+          }
         }
-      }
-      if (need_reorder) {
-        for (int64_t i = 0; i < child_cnt; ++i) {
-          children[i] = filter_conditions_.at(i).filter_;
+        if (need_reorder) {
+          for (int64_t i = 0; i < sortable_cnt; ++i) {
+            children[i] = filter_conditions_.at(i).filter_;
+          }
+          reordered = true;
         }
-        reordered = true;
       }
     }
   } else if (filter.is_logic_op_node()) {
@@ -144,12 +238,18 @@ void ObWhereOptimizer::judge_filter_whether_enable_reorder(sql::ObPushdownFilter
     // do nothing
   } else if (filter->is_logic_op_node()) {
     bool enable_reorder = true;
-    for (int64_t i = 0; i < filter->get_child_count(); ++i) { // enable reorder of this filter if all childs are not logic op nodes
+    for (uint32_t i = 0; i < filter->get_child_count(); ++i) {
       sql::ObPushdownFilterExecutor *child = filter->get_childs()[i];
-      if (child->is_logic_op_node()) {
+      if (nullptr == child) {
+        enable_reorder = false;
+      } else if (child->is_logic_op_node()) {
         enable_reorder = false;
         judge_filter_whether_enable_reorder(child);
       } else if (child->is_sample_node()) {
+        enable_reorder = false;
+      } else if (filter->is_logic_and_node() && get_static_and_child_tier(child) >= 3) {
+        // Keep disable_bypass short-circuit active for BLACK_FILTER/DYNAMIC/etc. children;
+        // static_reorder_and_filters already hoisted pure WHITE_FILTERs ahead of them.
         enable_reorder = false;
       }
     }

@@ -57,7 +57,8 @@ ObDASFuncDataIter::ObDASFuncDataIter()
     merge_memctx_(),
     doc_ids_(),
     read_count_(0),
-    start_table_scan_(false)
+    start_table_scan_(false),
+    doc_id_is_uint64_(false)
   {}
 
 ObDASFuncDataIter::~ObDASFuncDataIter()
@@ -164,6 +165,7 @@ int ObDASFuncDataIter::inner_init(ObDASIterParam &param)
       common::ObDatumBasicFuncs *basic_funcs = ObDatumFuncs::get_basic_func(merge_param.doc_id_expr_->datum_meta_.type_,
                                                                         merge_param.doc_id_expr_->datum_meta_.cs_type_);
       cmp_func_ = basic_funcs->null_first_cmp_;
+      doc_id_is_uint64_ = (common::ObUInt64Type == merge_param.doc_id_expr_->datum_meta_.type_);
       if (main_lookup_iter_ && OB_FAIL(init_main_lookup_scan_param(main_lookup_param_,
                                                                    main_lookup_ctdef_,
                                                                    main_lookup_rtdef_,
@@ -237,6 +239,7 @@ int ObDASFuncDataIter::inner_release()
   main_lookup_param_.destroy();
   read_count_ = 0;
   start_table_scan_ = false;
+  doc_id_is_uint64_ = false;
   return ret;
 }
 
@@ -340,8 +343,22 @@ int ObDASFuncDataIter::build_tr_merge_iters_rangekey()
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(eval_ctx_->get_datum_access_ctx(datum_access_ctx))) {
   } else {
-    lib::ob_sort(doc_ids_.begin(), doc_ids_.end(),
-                 FtsDocIdCmp(cmp_func_, datum_access_ctx, &ret));
+    if (doc_id_is_uint64_) {
+      lib::ob_sort(
+          doc_ids_.begin(),
+          doc_ids_.end(),
+          [](const std::pair<ObDocIdExt, int> &a, const std::pair<ObDocIdExt, int> &b) {
+            const ObDatum &da = a.first.get_datum();
+            const ObDatum &db = b.first.get_datum();
+            if (OB_UNLIKELY(da.is_null() || db.is_null())) {
+              return da.is_null() && !db.is_null();
+            }
+            return da.get_uint() < db.get_uint();
+          });
+    } else {
+      lib::ob_sort(doc_ids_.begin(), doc_ids_.end(),
+                   FtsDocIdCmp(cmp_func_, datum_access_ctx, &ret));
+    }
     if (OB_FAIL(ret)) {
     }
     for (int64_t i = 0; OB_SUCC(ret) && i < iter_count_; i++) {

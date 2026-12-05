@@ -23,6 +23,19 @@
 
 namespace oceanbase
 {
+namespace common
+{
+class ObNewRange;
+class ObTabletID;
+} // namespace common
+namespace share
+{
+class SCN;
+} // namespace share
+namespace transaction
+{
+class ObTxDesc;
+} // namespace transaction
 namespace sql
 {
 
@@ -89,6 +102,48 @@ int build_das_text_retrieval_query(
     ObArray<double> &boost_values,
     ObFtsEvalNode *&root_node,
     bool &has_duplicate_boolean_tokens);
+
+struct ObDASRowkeyDocCacheState
+{
+  bool valid_;
+  int64_t ls_id_;
+  uint64_t tablet_sig_;
+  uint64_t max_commit_scn_val_;
+
+  ObDASRowkeyDocCacheState()
+    : valid_(false), ls_id_(0), tablet_sig_(0), max_commit_scn_val_(0)
+  {}
+
+  void reset()
+  {
+    valid_ = false;
+    ls_id_ = 0;
+    tablet_sig_ = 0;
+    max_commit_scn_val_ = 0;
+  }
+};
+
+using ObDASRowkeyDocLookupFn = bool (*)(
+    const common::ObTabletID &tablet_id,
+    int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const common::ObIArray<common::ObNewRange> &ranges,
+    uint64_t *out_doc_ids,
+    ObDASRowkeyDocCacheState &pre_state);
+
+using ObDASRowkeyDocPopulateFn = void (*)(
+    const common::ObTabletID &tablet_id,
+    int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const ObDASRowkeyDocCacheState &pre_state,
+    const common::ObIArray<common::ObNewRange> &ranges,
+    const uint64_t *doc_ids,
+    int64_t count);
+
+void install_das_rowkey_doc_cache_hooks(ObDASRowkeyDocLookupFn lookup_fn,
+                                        ObDASRowkeyDocPopulateFn populate_fn);
 
 } // namespace sql
 } // namespace oceanbase

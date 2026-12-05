@@ -311,8 +311,15 @@ public:
       use_vid_(false),
       is_hybrid_(false),
       distance_threshold_(FLT_MAX),
-      skip_delta_buffer_(false) {
+      skip_delta_buffer_(false),
+      fused_output_enabled_(false),
+      fused_rows_ready_(false),
+      fused_rows_aborted_(false),
+      executed_pre_filter_main_table_(false),
+      fused_cursor_(0),
+      fused_rows_() {
         extra_in_rowkey_idxs_.set_attr(ObMemAttr("ExtraIdx"));
+        fused_rows_.set_attr(ObMemAttr("HnswFused"));
       }
   
   virtual ~ObDASHNSWScanIter() {}
@@ -340,6 +347,23 @@ public:
   uint64_t adjust_batch_count(bool is_vectored, uint64_t batch_count);
   bool enable_using_simplified_scan() { return need_save_distance_result(); }
   inline bool has_func_lookup() {return OB_NOT_NULL(func_lookup_iter_) && OB_NOT_NULL(func_lookup_ctdef_) && OB_NOT_NULL(func_lookup_rtdef_);}
+  void set_fused_output_enabled(bool enabled) { fused_output_enabled_ = enabled; }
+  bool is_hnsw_bq_or_hybrid_or_ipivf() const { return is_hnsw_bq() || is_hybrid_ || is_ipivf(); }
+  bool has_fused_data_rows() const
+  {
+    return fused_output_enabled_
+        && fused_rows_ready_
+        && !fused_rows_aborted_
+        && OB_NOT_NULL(adaptor_vid_iter_)
+        && fused_rows_.count() == adaptor_vid_iter_->get_total();
+  }
+  bool did_pre_filter_on_main_table() const { return executed_pre_filter_main_table_; }
+  const ObTabletID &get_vid_rowkey_tablet_id() const { return vid_rowkey_tablet_id_; }
+  const ObTabletID &get_rowkey_vid_tablet_id() const { return rowkey_vid_tablet_id_; }
+  const ObExpr *get_distance_calc_expr() const { return distance_calc_; }
+  int ensure_fused_result_ready(bool is_vectorized);
+  int get_next_fused_row();
+  int get_next_fused_rows(int64_t &count, int64_t capacity);
 protected:
   int save_distance_expr_result(ObNewRow *row);
   int save_distance_expr_result(ObNewRow *row, int64_t size);
@@ -385,12 +409,15 @@ private:
   int set_func_lookup_rowkey(ObRowkey &rowkey);
   int filter_func_lookup_iter(bool is_vectorized, bool& filter_res);
   int filter_by_index_back(int64_t vid, ObNewRow *row, bool is_vectorized, bool& filter_res);
-  int post_query_vid_with_filter(ObVectorQueryAdaptorResultContext *ada_ctx, 
-                                ObPluginVectorIndexAdaptor* adaptor, 
+  int post_query_vid_with_filter(ObVectorQueryAdaptorResultContext *ada_ctx,
+                                int64_t extra_info_actual_size,
                                 int64_t hnsw_max_iter_scan_nums,
-                                int64_t& iter_scan_total_num, 
+                                int64_t& iter_scan_total_num,
                                 bool is_vectorized);
-  int process_adaptor_state_post_filter(ObVectorQueryAdaptorResultContext *ada_ctx, ObPluginVectorIndexAdaptor* adaptor, bool is_vectorized);
+  int process_adaptor_state_post_filter(ObVectorQueryAdaptorResultContext *ada_ctx,
+                                        ObPluginVectorIndexAdaptor* adaptor,
+                                        bool is_vectorized,
+                                        bool holds_query_lock = true);
   int process_adaptor_state_post_filter_once(ObVectorQueryAdaptorResultContext *ada_ctx, ObPluginVectorIndexAdaptor* adaptor);
   int get_single_row_from_data_filter_iter(bool is_vectorized);
   
@@ -619,6 +646,36 @@ private:
   bool is_hybrid_;
   float distance_threshold_;
   bool skip_delta_buffer_;
+
+  struct FusedDataRow
+  {
+    ObDatum *datums_;
+    float distance_;
+    FusedDataRow() : datums_(nullptr), distance_(0.0f) {}
+  };
+  static const int64_t MAX_FUSED_ROWS = 1024;
+  bool fused_output_enabled_;
+  bool fused_rows_ready_;
+  bool fused_rows_aborted_;
+  bool executed_pre_filter_main_table_;
+  int64_t fused_cursor_;
+  ObSEArray<FusedDataRow, 128> fused_rows_;
+
+  void reset_fused_rows()
+  {
+    fused_rows_.reuse();
+    fused_rows_ready_ = false;
+    fused_rows_aborted_ = false;
+    executed_pre_filter_main_table_ = false;
+    fused_cursor_ = 0;
+  }
+  void abort_fused_rows()
+  {
+    fused_rows_aborted_ = true;
+    fused_rows_ready_ = false;
+    fused_rows_.reuse();
+    fused_cursor_ = 0;
+  }
 
 private:
 

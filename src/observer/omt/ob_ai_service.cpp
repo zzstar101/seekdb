@@ -387,6 +387,21 @@ int reclaim_orphaned_running_tasks(observer::ObInnerSQLConnection &conn)
   return ret;
 }
 
+struct ScopedPlanCacheBypass
+{
+  explicit ScopedPlanCacheBypass(sql::ObSQLSessionInfo &session)
+      : session_(session), prev_(session.get_local_ob_enable_plan_cache())
+  {
+    session_.set_local_ob_enable_plan_cache(false);
+  }
+  ~ScopedPlanCacheBypass()
+  {
+    session_.set_local_ob_enable_plan_cache(prev_);
+  }
+  sql::ObSQLSessionInfo &session_;
+  bool prev_;
+};
+
 int claim_ai_task_batch(observer::ObInnerSQLConnection &conn,
                         ObIAllocator &allocator,
                         uint64_t &table_id,
@@ -503,6 +518,7 @@ int claim_ai_task_batch(observer::ObInnerSQLConnection &conn,
   }
 
   if (OB_SUCC(ret)) {
+    ScopedPlanCacheBypass pc_bypass(conn.get_session());
     ObSqlString claim_sql;
     int64_t affected_rows = 0;
     if (OB_FAIL(generate_ai_lease_id(lease_hex))) {
@@ -1468,17 +1484,27 @@ int process_ai_task_batch(observer::ObInnerSQLConnection &conn,
   did_work = false;
   next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
 
-  {
-    lib::ObMutexGuard claim_guard(claim_mutex);
-    if (OB_FAIL(claim_ai_task_batch(conn, allocator, table_id, claimed_requests,
-                                    lease_hex, claimed, next_wait_us))) {
-      LOG_WARN("failed to claim AI task batch", K(ret));
-    }
+  // Use non-blocking trylock on claim_mutex so peer AI workers never pile up
+  // blocking or deadlock across multi-column request_id groups; if another
+  // worker is currently claiming, yield 1ms (or wake immediately via chain-wakeup).
+  if (OB_SUCCESS != claim_mutex.trylock()) {
+    next_wait_us = 1000;
+    return OB_SUCCESS;
   }
+  if (OB_FAIL(claim_ai_task_batch(conn, allocator, table_id, claimed_requests,
+                                  lease_hex, claimed, next_wait_us))) {
+    LOG_WARN("failed to claim AI task batch", K(ret));
+  }
+  (void)claim_mutex.unlock();
 
   if (OB_FAIL(ret) || !claimed) {
     return ret;
   }
+
+  // Bypass ObPlanCache for all dynamic hex-literal / variable-IN-list / writeback
+  // SQL in this batch so AI background workers never write-lock plan-cache buckets
+  // or evict foreground query plans.
+  ScopedPlanCacheBypass pc_bypass(conn.get_session());
 
   if (OB_NOT_NULL(service) && claimed_requests.count() >= 4) {
     // Chain-wake one peer worker when backlog exceeds a tiny single-row write.
@@ -1687,6 +1713,7 @@ ObAiService::ObAiService()
     is_inited_(false),
     worker_cond_(),
     wakeup_epoch_(0),
+    waiting_workers_(0),
     claim_mutex_(),
     startup_reclaimed_(false)
 {
@@ -1751,8 +1778,8 @@ int ObAiService::start()
 void ObAiService::stop()
 {
   ObThreadPool::stop();
+  wakeup_epoch_.fetch_add(1, std::memory_order_seq_cst);
   ObThreadCondGuard guard(worker_cond_);
-  ++wakeup_epoch_;
   worker_cond_.broadcast();
 }
 
@@ -1776,11 +1803,7 @@ void ObAiService::run1()
   sqlclient::ObISQLConnectionGuard conn_guard;
   observer::ObInnerSQLConnection *conn = NULL;
   while (!has_set_stop()) {
-    uint64_t observed_epoch = 0;
-    {
-      ObThreadCondGuard guard(worker_cond_);
-      observed_epoch = wakeup_epoch_;
-    }
+    const uint64_t observed_epoch = wakeup_epoch_.load(std::memory_order_seq_cst);
     bool did_work = false;
     int64_t next_wait_us = AI_WORKER_RECOVERY_SCAN_US;
     int ret = OB_SUCCESS;
@@ -1813,17 +1836,27 @@ void ObAiService::run1()
 
 void ObAiService::wakeup()
 {
-  ObThreadCondGuard guard(worker_cond_);
-  ++wakeup_epoch_;
-  worker_cond_.signal();
+  // seq_cst Dekker pair with wait_for_work_(): increment epoch before checking
+  // waiting_workers_ so active workers absorb notifications with zero mutex lock,
+  // while sleeping workers never miss a wakeup.
+  wakeup_epoch_.fetch_add(1, std::memory_order_seq_cst);
+  if (waiting_workers_.load(std::memory_order_seq_cst) > 0) {
+    ObThreadCondGuard guard(worker_cond_);
+    worker_cond_.signal();
+  }
 }
 
 void ObAiService::wait_for_work_(const int64_t wait_us, const uint64_t observed_epoch)
 {
+  if (wakeup_epoch_.load(std::memory_order_seq_cst) != observed_epoch || has_set_stop()) {
+    return;
+  }
   ObThreadCondGuard guard(worker_cond_);
-  if (wakeup_epoch_ == observed_epoch && !has_set_stop()) {
+  waiting_workers_.fetch_add(1, std::memory_order_seq_cst);
+  if (wakeup_epoch_.load(std::memory_order_seq_cst) == observed_epoch && !has_set_stop()) {
     worker_cond_.wait_us(std::max<int64_t>(1, wait_us));
   }
+  waiting_workers_.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 int ObAiService::ensure_startup_reclaimed_(observer::ObInnerSQLConnection &conn)
@@ -1837,8 +1870,8 @@ int ObAiService::ensure_startup_reclaimed_(observer::ObInnerSQLConnection &conn)
         LOG_WARN("startup AI task reclaim not ready yet", K(ret));
       } else {
         startup_reclaimed_.store(true, std::memory_order_release);
+        wakeup_epoch_.fetch_add(1, std::memory_order_seq_cst);
         ObThreadCondGuard guard(worker_cond_);
-        ++wakeup_epoch_;
         worker_cond_.broadcast();
       }
       conn.set_user_timeout(0);

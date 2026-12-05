@@ -3701,6 +3701,140 @@ int ObDASIterUtils::create_vec_hnsw_lookup_tree(ObTableScanParam &scan_param,
     }
 
     // optional: create aux local lookup iter and local lookup iter
+    auto is_pd_filter_node_equal = [](auto &&self,
+                                      const ObPushdownFilterNode *a,
+                                      const ObPushdownFilterNode *b) -> bool {
+      if (a == b) {
+        return true;
+      }
+      if (OB_ISNULL(a) || OB_ISNULL(b) || a->get_type() != b->get_type()
+          || a->n_child_ != b->n_child_
+          || a->col_ids_.count() != b->col_ids_.count()) {
+        return false;
+      }
+      for (int64_t i = 0; i < a->col_ids_.count(); ++i) {
+        if (a->col_ids_.at(i) != b->col_ids_.at(i)) {
+          return false;
+        }
+      }
+      switch (a->get_type()) {
+        case PushdownFilterType::WHITE_FILTER: {
+          const ObPushdownWhiteFilterNode *wa = static_cast<const ObPushdownWhiteFilterNode *>(a);
+          const ObPushdownWhiteFilterNode *wb = static_cast<const ObPushdownWhiteFilterNode *>(b);
+          return wa->get_op_type() == wb->get_op_type() && wa->expr_ == wb->expr_;
+        }
+        case PushdownFilterType::BLACK_FILTER: {
+          const ObPushdownBlackFilterNode *ba = static_cast<const ObPushdownBlackFilterNode *>(a);
+          const ObPushdownBlackFilterNode *bb = static_cast<const ObPushdownBlackFilterNode *>(b);
+          if (ba->tmp_expr_ != bb->tmp_expr_
+              || ba->filter_exprs_.count() != bb->filter_exprs_.count()) {
+            return false;
+          }
+          for (int64_t i = 0; i < ba->filter_exprs_.count(); ++i) {
+            if (ba->filter_exprs_.at(i) != bb->filter_exprs_.at(i)) {
+              return false;
+            }
+          }
+          return true;
+        }
+        case PushdownFilterType::AND_FILTER:
+        case PushdownFilterType::OR_FILTER: {
+          for (uint32_t i = 0; i < a->n_child_; ++i) {
+            if (!self(self, a->childs_[i], b->childs_[i])) {
+              return false;
+            }
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    };
+    auto check_pre_filter_covers_data_filters = [&]() -> bool {
+      if (need_pre_lookup || OB_ISNULL(inv_idx_ctdef) || OB_ISNULL(data_table_ctdef) || OB_ISNULL(data_table_rtdef)) {
+        return false;
+      }
+      if (ObDASOpType::DAS_OP_TABLE_SCAN != inv_idx_ctdef->op_type_) {
+        return false;
+      }
+      const ObDASScanCtDef *inv_scan_ctdef = static_cast<const ObDASScanCtDef *>(inv_idx_ctdef);
+      if (inv_scan_ctdef->ref_table_id_ != data_table_ctdef->ref_table_id_
+          || 0 != data_table_rtdef->scan_flag_.read_latest_
+          || data_table_rtdef->is_for_foreign_check_) {
+        return false;
+      }
+      const ExprFixedArray &data_filters = data_table_ctdef->pd_expr_spec_.pushdown_filters_;
+      const ExprFixedArray &inv_filters = inv_scan_ctdef->pd_expr_spec_.pushdown_filters_;
+      for (int64_t i = 0; i < data_filters.count(); ++i) {
+        bool found = false;
+        for (int64_t j = 0; j < inv_filters.count(); ++j) {
+          if (data_filters.at(i) == inv_filters.at(j)) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return false;
+        }
+      }
+      const ObPushdownFilterNode *data_pd = data_table_ctdef->pd_expr_spec_.pd_storage_filters_.get_pushdown_filter();
+      const ObPushdownFilterNode *inv_pd = inv_scan_ctdef->pd_expr_spec_.pd_storage_filters_.get_pushdown_filter();
+      if (OB_NOT_NULL(data_pd)) {
+        if (OB_ISNULL(inv_pd)
+            || data_table_ctdef->pd_expr_spec_.pd_storage_flag_.is_filter_pushdown()
+                != inv_scan_ctdef->pd_expr_spec_.pd_storage_flag_.is_filter_pushdown()
+            || !is_pd_filter_node_equal(is_pd_filter_node_equal, data_pd, inv_pd)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const bool can_enable_fused_output =
+        OB_NOT_NULL(data_filter_iter)
+        && OB_NOT_NULL(data_table_ctdef)
+        && OB_NOT_NULL(data_table_rtdef)
+        && OB_NOT_NULL(attach_ctdef)
+        && ObDASOpType::DAS_OP_TABLE_LOOKUP == attach_ctdef->op_type_
+        && attach_ctdef->children_cnt_ >= 2
+        && OB_NOT_NULL(attach_ctdef->children_[1])
+        && ObDASOpType::DAS_OP_TABLE_SCAN == attach_ctdef->children_[1]->op_type_
+        && static_cast<const ObDASScanCtDef *>(attach_ctdef->children_[1]) == data_table_ctdef
+        && OB_ISNULL(func_lookup_iter)
+        && vec_aux_ctdef->extra_column_count_ == 0
+        && vec_aux_ctdef->relevance_col_cnt_ == 0
+        && !hnsw_scan_iter->is_hnsw_bq_or_hybrid_or_ipivf()
+        && 0 == data_table_rtdef->scan_flag_.read_latest_
+        && !data_table_rtdef->is_for_foreign_check_
+        && !data_table_rtdef->need_scn_
+        && !data_table_rtdef->fb_snapshot_.is_valid()
+        && OB_ISNULL(data_table_rtdef->sample_info_)
+        && 0 == data_table_rtdef->limit_param_.offset_
+        && data_table_ctdef->pd_expr_spec_.pd_storage_aggregate_output_.empty()
+        && OB_ISNULL(data_table_ctdef->trans_info_expr_)
+        && OB_ISNULL(data_table_ctdef->pd_expr_spec_.trans_info_expr_)
+        && [&]() -> bool {
+          const ExprFixedArray &out_exprs = data_table_ctdef->result_output_;
+          const ExprFixedArray &acc_exprs = data_table_ctdef->pd_expr_spec_.access_exprs_;
+          for (int64_t i = 0; i < out_exprs.count(); ++i) {
+            const ObExpr *e = out_exprs.at(i);
+            if (OB_ISNULL(e) || e->is_const_expr() || e == hnsw_scan_iter->get_distance_calc_expr()) {
+              continue;
+            }
+            bool found = false;
+            for (int64_t j = 0; j < acc_exprs.count(); ++j) {
+              if (acc_exprs.at(j) == e) {
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              return false;
+            }
+          }
+          return true;
+        }();
+    const bool pre_filter_covers_data_filters = check_pre_filter_covers_data_filters();
+
     if (OB_FAIL(ret)) {
     } else if (batch_count == 0) {
       ret = OB_ERR_UNEXPECTED;
@@ -3712,6 +3846,17 @@ int ObDASIterUtils::create_vec_hnsw_lookup_tree(ObTableScanParam &scan_param,
                      scan_param, alloc, vec_aux_ctdef, vec_aux_rtdef, data_table_ctdef, data_table_rtdef,
                      attach_ctdef, attach_rtdef, related_tablet_ids, trans_desc, snapshot,
                      related_tablet_ids.lookup_tablet_id_, hnsw_scan_iter, iter_tree, batch_count))) {
+      } else if (OB_NOT_NULL(iter_tree) && DAS_ITER_LOCAL_LOOKUP == iter_tree->get_type()) {
+        ObDASLocalLookupIter *top_lookup = static_cast<ObDASLocalLookupIter *>(iter_tree);
+        if (can_enable_fused_output) {
+          hnsw_scan_iter->set_fused_output_enabled(true);
+          top_lookup->set_vec_fused_hnsw_iter(hnsw_scan_iter);
+        } else if (pre_filter_covers_data_filters) {
+          top_lookup->set_vec_fused_hnsw_iter(hnsw_scan_iter);
+        }
+        if (pre_filter_covers_data_filters) {
+          top_lookup->set_skip_lookup_filters_when_prefilter(true);
+        }
       }
     } else {
       ObDASIter *aux_lookup_iter = nullptr;
@@ -3725,6 +3870,58 @@ int ObDASIterUtils::create_vec_hnsw_lookup_tree(ObTableScanParam &scan_param,
       } else if (OB_FAIL(create_local_lookup_sub_tree(scan_param, alloc, aux_lookup_ctdef, aux_lookup_rtdef, data_table_ctdef, data_table_rtdef,
                                                       attach_ctdef, attach_rtdef, related_tablet_ids, trans_desc, snapshot,
                                                       related_tablet_ids.lookup_tablet_id_, aux_lookup_iter, iter_tree, batch_count))) {
+      } else if (OB_NOT_NULL(iter_tree) && DAS_ITER_LOCAL_LOOKUP == iter_tree->get_type()) {
+        ObDASLocalLookupIter *top_lookup = static_cast<ObDASLocalLookupIter *>(iter_tree);
+        if (can_enable_fused_output) {
+          hnsw_scan_iter->set_fused_output_enabled(true);
+          top_lookup->set_vec_fused_hnsw_iter(hnsw_scan_iter);
+        } else if (pre_filter_covers_data_filters) {
+          top_lookup->set_vec_fused_hnsw_iter(hnsw_scan_iter);
+        }
+        if (pre_filter_covers_data_filters) {
+          top_lookup->set_skip_lookup_filters_when_prefilter(true);
+        }
+        if (OB_NOT_NULL(aux_lookup_iter)
+            && DAS_ITER_LOCAL_LOOKUP == aux_lookup_iter->get_type()
+            && related_tablet_ids.vid_rowkey_tablet_id_.is_valid()
+            && related_tablet_ids.rowkey_vid_tablet_id_.is_valid()
+            && OB_NOT_NULL(vid_rowkey_ctdef) && OB_NOT_NULL(vid_rowkey_rtdef)
+            && OB_NOT_NULL(data_table_ctdef)
+            && 1 == vid_rowkey_ctdef->rowkey_exprs_.count()
+            && OB_NOT_NULL(vid_rowkey_ctdef->rowkey_exprs_.at(0))
+            && ObIntType == vid_rowkey_ctdef->rowkey_exprs_.at(0)->datum_meta_.type_
+            && vid_rowkey_ctdef->result_output_.count() > 0
+            && vid_rowkey_ctdef->result_output_.count() == data_table_ctdef->rowkey_exprs_.count()
+            && vid_rowkey_ctdef->pd_expr_spec_.pushdown_filters_.empty()
+            && OB_ISNULL(vid_rowkey_ctdef->pd_expr_spec_.pd_storage_filters_.get_pushdown_filter())
+            && vid_rowkey_ctdef->pd_expr_spec_.pd_storage_aggregate_output_.empty()
+            && OB_ISNULL(vid_rowkey_ctdef->trans_info_expr_)
+            && OB_ISNULL(vid_rowkey_ctdef->group_id_expr_)
+            && 0 == vid_rowkey_rtdef->scan_flag_.read_latest_
+            && !vid_rowkey_rtdef->is_for_foreign_check_
+            && !vid_rowkey_rtdef->need_scn_
+            && !vid_rowkey_rtdef->fb_snapshot_.is_valid()
+            && OB_ISNULL(vid_rowkey_rtdef->sample_info_)
+            && 0 == vid_rowkey_rtdef->limit_param_.offset_
+            && 0 == vec_aux_ctdef->relevance_col_cnt_
+            && !hnsw_scan_iter->is_hnsw_bq_or_hybrid_or_ipivf()) {
+          bool exact_pk_output = true;
+          for (int64_t r = 0; r < vid_rowkey_ctdef->result_output_.count(); ++r) {
+            const ObExpr *e = vid_rowkey_ctdef->result_output_.at(r);
+            if (OB_ISNULL(e)
+                || e != data_table_ctdef->rowkey_exprs_.at(r)
+                || T_PSEUDO_GROUP_ID == e->type_
+                || T_PSEUDO_ROW_TRANS_INFO_COLUMN == e->type_) {
+              exact_pk_output = false;
+              break;
+            }
+          }
+          if (exact_pk_output) {
+            static_cast<ObDASLocalLookupIter *>(aux_lookup_iter)->enable_vid_rowkey_cache(
+                hnsw_scan_iter,
+                data_table_ctdef->rowkey_exprs_.count());
+          }
+        }
       }
     }
 

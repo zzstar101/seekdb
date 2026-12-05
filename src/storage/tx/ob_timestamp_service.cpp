@@ -98,6 +98,15 @@ int ObTimestampService::get_timestamp(int64_t &gts)
   return ret;
 }
 
+int ObTimestampService::get_read_only_timestamp(int64_t &gts)
+{
+  const int64_t current_time = ObClockGenerator::getClock() * 1000;
+  if (try_get_read_only_number(current_time, gts)) {
+    return OB_SUCCESS;
+  }
+  return get_timestamp(gts);
+}
+
 void ObTimestampService::get_virtual_info(int64_t &ts_value)
 {
   ts_value = last_id_;

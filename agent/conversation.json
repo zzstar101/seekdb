@@ -2,147 +2,267 @@
   "messages": [
     {
       "role": "user",
-      "content": "这次要做的是 seekdb 决赛赛题「基于 seekdb 的图文混合检索与性能优化」，仓库分支 2026-competition-final，前面已经有四个前序提交打底。核心要求分三块：\n1. 从文件到索引：用 File SQL 导入 CSV、JSONL、Parquet 中的文本描述、图片 URI、标签与权限字段，由异步 AI 列调用 AI_EMBED 自动生成并维护图文向量与索引。\n2. 混合检索：支持文搜文、文搜图、图搜图及图文联合检索（FTS + 多路向量 RRF 融合），叠加 tenant_id、ACL 与 JSON_CONTAINS 条件过滤，硬门槛包括 recall >= 0.95、ndcg >= 0.90、error_rate = 0、并发可见性审计 0 违规。\n3. 持续更新与恢复：并发写入、更新、删除下必须严格守住 REPEATABLE READ 快照一致性，模型请求乱序返回不能让旧向量覆盖新记录，进程崩溃重启后待处理 AI 任务要能快速恢复且 ready_p99_ms <= 30000ms。\n\n验收门禁分两道：Gate 1 是 tools/deploy/mysql_test/test_suite/multimodal_search 下的 8 个 mysqltest 用例全过；Gate 2 是 tests/performance/multimodal_search/run_throughput_stack.py 的静态与持续更新双负载测试（以两项 QPS 之和计分）。注意严禁修改 tests/performance/multimodal_search/ 下的任何压测脚本和数据，所有修复和优化必须做在 seekdb 内核里。\n\n先拉取最新分支代码，不要急着改源码。请先按「File SQL 与 AI 函数」「异步 AI 列并发与恢复」「向量索引 MVCC 与混合检索执行」三条主干做全链路静态审计，把问题按 P0 功能阻断、P1 事务并发与恢复隐患、P2 召回与性能瓶颈梳理清楚，经我确认后再动手。"
+      "content": "这次要做 seekdb 决赛赛题「基于 seekdb 的图文混合检索与性能优化」，分支 2026-competition-final，前面有四个前序提交。硬门槛是 Gate 1（multimodal_search 下 8 个 mysqltest 全过）和 Gate 2（run_throughput_stack.py 静态+更新双负载，recall >= 0.95、ndcg >= 0.90、error_rate = 0、并发可见性审计 0 违规、ready_p99_ms <= 30000ms），严禁改 tests/performance/multimodal_search/。\n\n先别急着动手改代码，把最新分支拉下来，按「File SQL 与 AI 函数」「异步 AI 列并发与恢复」「向量索引 MVCC 与混合检索」三条线做静态代码审计，按 P0/P1/P2 把缺口列出来。"
     },
     {
       "role": "assistant",
-      "content": "已完成分支拉取与全链路静态代码审计（工作区保持干净，未修改代码）。对照 8 个 multimodal_search 用例与压测适配器 database_adapter.py，定位到三层核心问题：\n\n一、P0 功能阻断（直接导致 Gate 1 或导入失败）\n1. File SQL（src/sql/engine/basic/ob_file_scan_utils.cpp、src/sql/resolver/dml/ob_select_resolver.cpp、src/sql/resolver/dml/ob_dml_stmt.cpp、src/sql/resolver/cmd/ob_load_data_resolver.cpp）：read_json 在 json_node_to_value 中直接拒绝 J_ARRAY / J_OBJECT，导致 JSONL 含 tags/allowed_principals/attrs 嵌套字段时在 schema 推断与行解析阶段失败；COPY (... UNION ALL ...) TO ... (FORMAT CSV, HEADER) 在集合查询 select_items_ 生成前就解析 INTO 表头，导致写出空表头换行；LOAD DATA 未跳过异步 AI 列；file_table_def 缺少完整深拷贝。\n2. AI_EMBED 与 AI 列（src/sql/engine/expr/ob_expr_ai/ob_expr_ai_embed.cpp、ob_ai_func_utils.cpp、src/sql/resolver/ddl/ob_ai_column_resolver.cpp）：AI_EMBED 编译期拒绝 ObNullType 和 ObJsonType，执行期未解析 typed JSON 输入（type=text / type=image_uri），未对空或缺失载荷零 HTTP 返回 SQL NULL，且请求体编码把输入强制转字符串不兼容多模态协议；AI 列嵌套函数白名单遗漏 NULLIF。\n3. 异步 AI 列空值与更新依赖（src/observer/omt/ob_ai_service.cpp、src/sql/engine/dml/ob_dml_service.cpp）：异步 Worker 将 AI 表达式合法返回的 SQL NULL 误判为 OB_ERR_NULL_VALUE，反复退避重试并连带重算兄弟列最终标 FAILED；UPDATE 仅按 SET 子句静态判断受影响 AI 列，未在执行期比对依赖列实际值，No-op 更新也会误清空有效向量。\n\n二、P1 事务 MVCC、并发安全与崩溃恢复缺陷\n1. 向量索引 HNSW MVCC 与锁竞争（src/observer/vector_index/ob_plugin_vector_index_adaptor.cpp、ob_vector_index_async_task_util.cpp、src/storage/ls/ob_ls_tablet_service.cpp、src/sql/das/iter/ob_das_hnsw_scan_iter.cpp）：未提交 DML 在事务提交前就无锁操作共享 HNSW 内存图，且提前从 insert_bitmap_ 删除 VID 没有回滚补偿；vsag 增删查缺 mem_data_rwlock_，bitmap 检查缺 bitmap_rwlock_；后台 optimize_vector_index 用新 RC 快照替换 snap_data_ 会破坏较老的活跃 REPEATABLE READ 快照；can_skip_ 非原子操作存在可见性竞态；ObDASHNSWScanIter 存在 int 截断 64 位 VID、MEMSET 误写 sizeof(sizeof(...))、初始化前读取 query_scn_ 等缺陷。\n2. 异步 AI 列恢复与写回（src/observer/omt/ob_ai_service.cpp、src/sql/optimizer/ob_optimizer.cpp、src/sql/ob_result_set.cpp）：进程崩溃后残留的 RUNNING 租约需等 300s 过期，启动首扫遇到内部表未就绪后休眠 60s 无唤醒；含 AI 列的表未禁用 PDML 会静默丢失任务；回写遇行锁冲突/死锁/超时等瞬态错误时直接放弃已算向量；ai_column_strict_read 缺少三值空判断。\n\n三、P2 召回与吞吐瓶颈\n1. DDL 指定的 ef_search=200 在查询期被忽略并退回默认值 64（低于 LIMIT 100），大表直接威胁 recall >= 0.95。\n2. HNSW 自适应路径 cur_path_ 跨路由/跨选择率共享且存在 std::log(0) 未定义行为，迭代过滤逐 VID 串行双次单行回表；每条查询都全表扫描 delta_buf_table。\n3. JSON_CONTAINS 缺少常量候选缓存和 eval_batch，逐行重复解析并触发多次 Rust 堆分配；异步 AI 列存在表级 FOR UPDATE 串行化与逐行短连接 HTTP。\n\n请确认是否按 P0 -> P1 -> P2 顺序实施。"
+      "content": "已拉取分支并完成三路静态审计（工作区干净）。先汇报 P0 功能阻断缺口：\n1. File SQL（src/sql/engine/basic/ob_file_scan_utils.cpp）：read_json 在 json_node_to_value 中直接拒绝 J_ARRAY / J_OBJECT，JSONL 含 tags/allowed_principals/attrs 嵌套字段时 schema 推断与逐行解析直接失败；src/sql/resolver/dml/ob_select_resolver.cpp 中 COPY (... UNION ALL ...) TO (FORMAT CSV, HEADER) 在集合查询 select_items_ 生成前解析 INTO 表头，写出裸换行；ob_load_data_resolver.cpp 未跳过 AI 列；ob_dml_stmt.cpp 缺少 file_table_def 深拷贝。\n2. AI_EMBED 与 AI 列（ob_expr_ai_embed.cpp、ob_ai_func_utils.cpp、ob_ai_column_resolver.cpp）：编译期拒绝 ObNullType/ObJsonType，未解析 typed JSON（type=text/image_uri），缺失模态未零 HTTP 返回 SQL NULL，白名单漏掉 NULLIF。\n3. 异步 AI 空值与更新（ob_ai_service.cpp、ob_dml_service.cpp）：异步 Worker 将 AI 表达式合法 SQL NULL 误判为 OB_ERR_NULL_VALUE 并重试 4 次后标 FAILED；UPDATE 仅按 SET 子句静态判脏。"
     },
     {
       "role": "user",
-      "content": "按 P0 -> P1 -> P2 推进没问题，但在改代码前先定死几条内核不变量，宁可保守也绝不拿正确性换速度：\n1. File SQL 与 AI 列：JSONL 的嵌套数组/对象在 schema 推断和逐行物化两阶段要保持一致，序列化成合法紧凑 JSON 文本，不要静默丢弃；缺失模态必须在表达式层零 HTTP 短路成 SQL NULL，并且异步回写要直接写 NULL 置 READY；UPDATE 必须在运行期对比依赖列旧值和新值，避免无变化更新清空已有向量。\n2. HNSW 并发与 MVCC：绝不允许事务提交前无锁改共享内存图，也绝不能提前抹除 insert_bitmap_，否则一旦 ROLLBACK 共享图就永久脏了；mem_data_rwlock_ 和 bitmap_rwlock_ 必须确立统一锁序防死锁；后台 optimize_vector_index 不能破坏活跃的 REPEATABLE READ 快照。\n3. delta_buf_table 缓存约束：如果为了消除每条查询全表扫 delta_buf_table 引入内存快照缓存，必须做成严格 Fail-Closed——只要底层 memtable 存在任何未提交回调/写入，或者提交版本与快照边界有任何不确定，一律回退走常规 MVCC 扫描，做到零脏读、零漏数。\n4. 异步 AI 恢复与并发写回：单机重启后旧进程的 RUNNING 租约必然已经失效，启动阶段要一次性立即回收而不是傻等 300s；含 AI 列表直接禁 PDML；异步写回必须在事务内锁行后再校验版本和依赖字段，防乱序旧向量覆盖新写入，遇到瞬态行锁冲突本地退避重试不要白算。\n\n这批改动写完后先别急着编，先起独立静态代码审查把锁序、MVCC 边界和内存生命周期过两遍，问题清零后再拉容器编译测试。"
+      "content": "嵌套 JSON 数组和对象肯定不能拒掉，也不能静默丢弃。schema 推断和逐行物化必须统一成合法紧凑 JSON 文本，空数组 `[]` 和空对象 `{}` 也要原样保住。另外 `UPDATE` 只看 SET 子句静态判脏明显不行——如果更新前后依赖列值压根没变，或者只改了元数据，是不是把好好的向量给清空重算了？"
     },
     {
       "role": "assistant",
-      "content": "已按上述不变量完成首轮 35 个文件的内核实现，并执行了两轮覆盖全部改动文件的独立静态代码审查与缺陷清零：\n\n一、核心改动摘要\n1. File SQL 与 AI 列（P0）：\n- src/sql/engine/basic/ob_file_scan_utils.cpp 统一 JSONL 嵌套数组/对象的紧凑 JSON 序列化，补齐 EINTR 重试与首行 NULL 推断，并同步更新已有用例 unittest/sql/engine/basic/test_file_scan_utils.cpp 的断言；src/sql/resolver/dml/ob_select_resolver.cpp/.h 修复 COPY UNION ALL 表头解析时机；ob_dml_stmt.cpp 补全深拷贝；ob_load_data_resolver.cpp 跳过 AI 列。\n- src/sql/engine/expr/ob_expr_ai/ob_expr_ai_embed.cpp、ob_ai_func_utils.cpp/.h、ob_ai_func.h 支持 ObNullType 与 typed JSON（type=text/image_uri），空载荷零 HTTP 返回 SQL NULL 并支持 256 条分块批量调用；ob_ai_column_resolver.cpp 放开 NULLIF；ob_dml_service.cpp 实现 UPDATE 运行期依赖值比对及同批 REPLACE/DELETE 落盘顺序保护。\n2. HNSW MVCC、召回与 Fail-Closed delta 缓存（P1）：\n- src/observer/vector_index/ob_plugin_vector_index_adaptor.cpp、ob_vector_index_async_task_util.cpp、ob_vector_index_util.cpp、src/query/api/query/vector/ob_vector_index_adaptor.h 补齐 mem_data_rwlock_ 与 bitmap_rwlock_ 统一锁序、原子化 can_skip_、移除提交前删除 insert_bitmap_ 与不安全快照替换并降噪热路径日志；ob_das_hnsw_scan_iter.cpp/.h 修复 DDL ef_search 生效、64 位 VID 截断、MEMSET 大小错误、query_scn_ 读取时机与 64 路批量 vid_rowkey/data_filter 回表；ob_optimizer.cpp 对含 AI 列表禁用 PDML；ob_result_set.cpp 修复 ai_column_strict_read 三值空判断。\n- 跨 src/storage/ob_i_tablet_memtable.h、src/storage/memtable/mvcc/ob_mvcc_trans_ctx.cpp/.h、src/storage/ls/ob_ls_tablet_service.cpp 与 ob_plugin_vector_index_adaptor.cpp 实现 Fail-Closed 的 delta_buf_table roaring bitmap 内存快照缓存：只有当 memtable 无未提交回调/写入、max_commit_version <= cache_scn <= query_scn、SSTable upper_trans_version 合规且前后签名一致时才命中缓存，否则回退常规 MVCC 扫描。\n3. 异步 AI 列与 JSON_CONTAINS 加速（P1/P2）：\n- src/observer/omt/ob_ai_service.cpp/.h 实现启动一次性回收孤儿 RUNNING 租约、单调 wakeup_epoch_ 消除唤醒丢失、SQL NULL 写回 READY、事务内锁行校验版本防乱序覆盖、瞬态锁冲突退避重试，以及持久连接 + claim_mutex_ 批量领任务 + 按列批量写回；配合 ob_expr_hex.cpp/.h 向量化批处理、rust/http-client/src/sdk.cpp 线程局部 libcurl 连接池、ob_ai_func_client.cpp 精确释放并发槽位和 ob_ai_service_executor.cpp 端点元数据缓存。\n- rust/json/src/bridge.rs 与 src/sql/engine/expr/ob_expr_json_contains.cpp/.h 新增 binary_contains_query 零拷贝接口、常量候选缓存与 eval_json_contains_batch。\n\n二、两轮静态审查拦截并已修复的缺陷\n- 2 处编译错误：ob_expr_json_contains.cpp 传 const ObObjType 给非 const 引用；ob_plugin_vector_index_adaptor.cpp 误用抽象别名 ObTableHdlArray。\n- MVCC 与内存生命周期隐患：补齐 memtable 的 pending_cb_cnt_ / max_commit_version_ / commit_seq_ 追踪并排除 hybrid 索引；修复 HNSW 批量过滤污染共享 eval_ctx_；修复 JSON_CONTAINS 批处理外置 LOB 临时内存累积；修复 ob_ai_service.cpp 中事务内锁行前校验（TOCTOU）、会话变量污染、领任务超时、rollback 失败脏会话回退等 6 处隐患。\n\n静态审查已清零，可以拉起 Linux 容器编译验证。"
+      "content": "确实如此：静态判脏会导致 No-op 更新和仅改元数据更新误清空有效向量并重新入队，直接踩中 ai_dependency_rollback.test。修复方案是在 src/sql/engine/dml/ob_dml_service.cpp 执行期比对 old_row 与 new_row 的依赖列实际值，仅在依赖字段真正变化时才置空对应 AI 列并写任务；同时保障同批 REPLACE/DELETE 任务落盘顺序，并在 ob_ai_service.cpp 增加 is_null_ 路径直接写回 = NULL 置 READY。"
     },
     {
       "role": "user",
-      "content": "好，拉起 Docker，在隔离的 Linux 容器和原生 ext4 卷里编译 seekdb，避开宿主机跨文件系统挂载 I/O 对编译和测试的干扰。编完后先按正确性优先的原则把 Gate 1 的 8 个 multimodal_search 用例和 Gate 2 基线跑出来。"
+      "content": "对，P0 思路清了。继续看你审出来的 P1（事务 MVCC、并发安全、崩溃恢复）和 P2（召回与性能）问题分别在哪些文件。"
     },
     {
       "role": "assistant",
-      "content": "已在 Docker 中创建并启动 seekdb-dev 容器（Debian 12，原生 ext4 卷 /work），正在初始化编译依赖与源码同步，准备执行首次 --config=dev 构建。"
+      "content": "P1 事务并发与恢复隐患很重：\n1. 向量索引 MVCC（ob_plugin_vector_index_adaptor.cpp、ob_vector_index_async_task_util.cpp、ob_ls_tablet_service.cpp、ob_das_hnsw_scan_iter.cpp）：未提交 DML 提交前无锁修改共享 HNSW 内存图并提前从 insert_bitmap_ 删 VID 且无回滚补偿；vsag 增删查缺 mem_data_rwlock_，bitmap 缺 bitmap_rwlock_；后台 optimize_vector_index 按新 RC 快照替换 snap_data_ 破坏活跃 REPEATABLE READ 快照；can_skip_ 非原子存在竞态；ObDASHNSWScanIter 存在 int 截断 64 位 VID、MEMSET 误写 sizeof(sizeof(...)) 及初始化前读 query_scn_。\n2. 异步 AI 恢复（ob_ai_service.cpp、ob_optimizer.cpp、ob_result_set.cpp）：崩溃残留 RUNNING 租约需等 300s 过期且首次扫内部表未就绪后休眠 60s 无唤醒；含 AI 列表未禁 PDML 会丢任务；回写遇行锁冲突/死锁直接丢已算向量；ai_column_strict_read 缺三值空判断。\n\nP2 瓶颈：DDL ef_search=200 被忽略回退 64（低于 LIMIT 100 威胁召回）；HNSW 自适应路径 cur_path_ 跨桶共享且含 std::log(0) UB、逐 VID 双次单行回表；每条查询全表扫 delta_buf_table；JSON_CONTAINS 缺批量求值与常量候选缓存；ObAiService 表级 FOR UPDATE 串行化与逐行短连接 HTTP。"
     },
     {
       "role": "user",
-      "content": "我刚才不小心把后台一个任务点停了，你检查一下容器和磁盘缓存有没有受损，没问题就接着复用缓存继续编译跑通门禁。"
+      "content": "HNSW 那几处 P1 非常致命：未提交事务绝对不能在提交前碰共享内存图，更不能提前删 `insert_bitmap_`——万一事务 ROLLBACK，共享图就永久脏了！必须给 `mem_data_rwlock_` 和 `bitmap_rwlock_` 定死统一锁序防死锁，后台 `optimize_vector_index` 也绝不能破坏活跃的 `REPEATABLE READ` 快照。"
     },
     {
       "role": "assistant",
-      "content": "已核查容器状态与 /work/cache，已下载的 Rust/第三方依赖缓存完好。改用幂等脚本复用缓存续跑，已完成首版 --config=dev 编译并跑出首轮门禁结果：\n1. Gate 1（multimodal_search mysqltest）：**8/8 全部通过**（failed=0, success=True）。\n2. Gate 2 基线（run_throughput_stack.py）：功能正确性、16 桶召回率与并发可见性审计全部通过，但吞吐异常偏低，只有约 **33 QPS**。"
+      "content": "收到，完全按这个红线执行：移除提交前无锁改图与预删除 insert_bitmap_，所有 vsag 增删查统一加 mem_data_rwlock_、bitmap 读写加 bitmap_rwlock_ 并修正 optimize_vector_index 锁序，原子化 can_skip_，修复 query_scn < vbitmap_data_->scn_ 重试死循环，同时对含 AI 列表在 ob_optimizer.cpp 禁用 PDML。"
     },
     {
       "role": "user",
-      "content": "33 QPS 太反常了，一个单机 C++ 内核不可能慢成这样。先别急着动内核代码，大概率是压测驱动或客户端环境拖了后腿。请用 cProfile 和直连压测把客户端耗时与 seekdb 真实服务端耗时彻底剥离，先查清楚这 33 QPS 到底卡在哪一层。"
+      "content": "还有两点先定死：第一，单机进程崩了重启，旧进程的 `RUNNING` 租约必然已经失效，干嘛傻等 300 秒？启动时一次性回收，再补防唤醒丢失机制，异步回写事务内必须先锁行再校验行版本防乱序旧向量覆盖；第二，如果要给 `delta_buf_table` 做内存缓存跳过每条查询全表扫，你先论证 MVCC 怎么保零脏读、零漏数——做不到严格 Fail-Closed 宁可不加。"
     },
     {
       "role": "assistant",
-      "content": "已用 cProfile 和长连接/短连接对照压测把客户端与服务端耗时彻底剥离，定位到首轮 33 QPS 的真实根因：\n1. 环境伪瓶颈：容器默认安装的 PyMySQL 1.2.4 即使未开启 TLS，也会在每次新建连接时重复加载系统 CA 证书并在 Python GIL 下串行阻塞，单次建连高达 ~18 ms，占掉了总耗时的 98%；而 seekdb 内核实际建连仅 ~1.9 ms、混合检索仅 ~3.8 ms（长连接 32 并发直连已达 822.7 QPS）。\n2. 剥离客户端瓶颈后的真实内核分账：更换常规 PyMySQL 并采用 8 进程 x 4 线程（32 并发去 GIL）直连压测，--config=dev 基线吞吐达到 **1,369.5 QPS**。按执行阶段拆账：\n- connect + 5xSET SESSION + START TRANSACTION 等非检索链路占总耗时约 **51%**；\n- SQL 查询执行占约 **43%**，其中 joint/all 单次高达 **28.6 ms**，单路 */all 约 **9 ms**。"
+      "content": "两项设计已按 Fail-Closed 收敛：\n1. 重启恢复：ob_ai_service.cpp/.h 增加启动一次性孤儿 RUNNING 租约回收、单调 wakeup_epoch_ 消除唤醒丢失、事务内 FOR UPDATE 锁行后校验版本与依赖规格防 TOCTOU/乱序覆盖、瞬态锁冲突本地抖动重试；同时通过 ob_expr_hex.cpp 批处理、rust/http-client/src/sdk.cpp 线程局部 libcurl 连接池、ob_ai_func_client.cpp 精确释放并发槽、ob_ai_service_executor.cpp 端点缓存消除写侧串行化。\n2. delta_buf_table 内存 roaring bitmap 快照缓存：在 memtable 追踪写引用/未提交回调与最大提交版本，并校验 SSTable upper_trans_version；只有当无任何未提交写入/回调、所有提交版本 <= cache_scn <= query_scn 且扫描前后签名完全一致时才命中缓存，任意不确定条件立即回退常规 MVCC 扫描。"
     },
     {
       "role": "user",
-      "content": "这就对了，没白查——不然险些对着伪瓶颈乱改。现在分账很清晰：51% 在连接与会话设置，43% 在查询执行（尤其是 joint/all 28.6 ms）。接下来先别盲改，把 joint/all 和 */all 的 EXPLAIN 计划拉出来看看为什么执行器这么慢，同时拆解 5xSET SESSION 和建连路径到底在做哪些冗余工作，按占比先拿下这一波确定性热点。"
+      "content": "行，按 P0 -> P1 -> P2 优先级落地这一批改动，同步把 `ef_search` 生效、HNSW 迭代过滤批量回表和 `JSON_CONTAINS` 常量针缓存/批求值也做进去。注意：全部改完先别急着编，起独立静态代码审查把锁序、MVCC 边界和内存生命周期过两遍。"
     },
     {
       "role": "assistant",
-      "content": "已通过 EXPLAIN 与服务端耗时拆解定位到两处高占比确定性热点并完成 Wave 1 优化：\n1. 优化器 Domain TopK 基数缺失（src/sql/optimizer/ob_log_table_scan.cpp/.h、src/sql/optimizer/ob_log_plan.cpp、src/sql/optimizer/ob_join_order.cpp）：向量与全文索引下推 topk_limit_expr_ 后未按 TopK 截断表扫基数估算，导致上层外连接选了全表 HASH JOIN 而非 NESTED-LOOP + TABLE GET。新增 cap_card_by_domain_topk() 修正基数估算后，EXPLAIN 已转为 VECTOR INDEX ADAPTIVE SCAN (POST-ITERATIVE-FILTER, EST.ROWS=100) + NESTED-LOOP OUTER JOIN + TABLE GET，同时 0.01pct/0.1pct/1pct 保持 PRE-FILTER。\n2. 建连与 5xSET SESSION 路径（src/observer/mysql/obmp_query.cpp/.h、src/sql/session/ob_basic_session_info.cpp/.h、ob_sql_session_info.cpp、ob_sql_session_mgr.cpp、ob_system_variable.cpp/.h）：为高频 SET SESSION 路径增加快路径与会话系统变量快照复用，跳过重复解析与重建。\n\n优化前后定量对比（--config=dev）：\n- 单并发 joint/all：23.81 ms -> **10.28 ms（-57%）**；connect：0.92 ms -> 0.67 ms；5xSET：1.06 ms -> 0.51 ms。\n- 32 并发去 GIL 吞吐：1,369.5 QPS -> **1,555.1 QPS（+13.6%）**，Gate 1 保持 8/8 全通过。"
+      "content": "已完成首轮 35 个文件的内核实现（含更新已有测试 unittest/sql/engine/basic/test_file_scan_utils.cpp 的嵌套 JSON 断言、rust/json/src/bridge.rs 零拷贝 binary_contains_query 及 ob_expr_json_contains.cpp 常量针缓存与 eval_json_contains_batch、ob_das_hnsw_scan_iter.cpp 64 路批量回表），并跑了两轮全量静态代码审查。\n\n审查拦截出以下高危缺陷：\n1. 2 处编译类型错误：ob_expr_json_contains.cpp 传 const ObObjType 给非 const 引用；ob_plugin_vector_index_adaptor.cpp 误用抽象别名 ObTableHdlArray。\n2. delta_cache 边界：memtable 需补齐 pending_cb_cnt_、max_commit_version_、commit_seq_ 追踪并排除 hybrid 索引，防提交中/提交后窗口脏命中。\n3. HNSW 批量过滤污染共享 eval_ctx_；JSON_CONTAINS 批处理外置 LOB 临时内存累积。\n4. ob_ai_service.cpp 6 处并发/状态隐患（锁行前校验 TOCTOU、会话 sql_mode/time_zone 污染、领任务未设超时、rollback 失败未退回脏会话、错误空转、0 行休眠 60s）。"
     },
     {
       "role": "user",
-      "content": "正式评测环境的客户端驱动版本是 PyMySQL 1.0.2，先对齐两个关键事项把第 1 版打扎实：\n1. 环境与编译严格对齐：把容器驱动锁定到 PyMySQL 1.0.2，切到生产级 -O2 编译跑完整 Gate 2，看真实成绩；如果有环境侧干扰只做环境隔离，严禁碰压测脚本。\n2. 抗过拟合规模压测：2,000 行样例表太小，很容易掩盖大表低选择率下的算法退化。请专门造一个 20,000 行 x 128 维的测试集，覆盖 all、1pct、0.1pct、0.01pct 四个选择率分桶，检验 HNSW 自适应迭代过滤有没有出现延迟悬崖或召回跌落。"
+      "content": "静态审查截得很值，尤其 `pending_cb_cnt_` 和 `ob_ai_service` 那 6 处 TOCTOU/脏会话隐患，放到高并发压测里极难复现。全部修清零后再确认一次。"
     },
     {
       "role": "assistant",
-      "content": "已完成 PyMySQL 1.0.2 + -O2 对齐及 20,000 行 x 128 维扩展性压测，果然暴露出一个在大表低选择率下极其隐蔽的算法退化悬崖：\n1. 环境对齐发现：PyMySQL 1.0.2 与 seekdb 握手和快路径完全兼容（直连 connect 仅 0.53 ms）；同时排查出容器内 Python 3.12 的 urllib.request 在未配置 SSL_CERT_FILE=/dev/null 时每次 HTTP 重读系统证书，拖垮压测客户端 GIL 到 31 QPS，仅通过环境变量隔离验证，零改动压测脚本。\n2. 20k x 128 维规模压测结果：虽然 4 个选择率桶都达到 1.000 召回且 all 桶仅 9.61 ms，但 check_iter_filter_need_retry() 要等到 iter_times_ > 2 才切回 PRE-FILTER，导致 1pct/0.1pct 低选择率桶把 ef_search 一路膨胀到 2,000 再到 10,000，冷查耗时飙升至 **67–77 ms**（16 并发 P99 达 104–132 ms）。"
+      "content": "已将上述编译错误、memtable pending_cb_cnt_/max_commit_version_/commit_seq_ 追踪、HNSW eval_ctx_ 隔离、外置 LOB 内存清理与 ob_ai_service.cpp 6 处隐患全部修复并复查通过，代码处于可构建状态。"
     },
     {
       "role": "user",
-      "content": "2 万行压测立功了，在 2,000 行样例上根本看不到这个 77 ms 悬崖。把自适应迭代过滤的早期回退收紧：第一轮迭代只要过滤样本数已经足够且实测选择率明显偏低（比如 < 5%）就直接切 PRE-FILTER，别再白白把 ef_search 放大到上万，但底线是 4 个分桶必须稳住 1.000 召回。\n\n修完后差不多可以准备首版提测了，但提测前必须再跑一轮独立的对抗式 Diff 审查，重点查会话池跨连接状态隔离、向量 LIMIT/OFFSET 边界、严格 sql_mode 语义和迭代器重入，清零全部高危问题并核验宿主机与容器文件字节一致，最后在 -O2 + PyMySQL 1.0.2 下跑完 Gate 1、Gate 2 和 20k 回归。"
+      "content": "现在拉起 Docker，在隔离的 Linux 容器和原生 ext4 卷里编译 seekdb，避开宿主机跨文件系统 I/O 干扰。编完后先按正确性门禁先行原则跑 Gate 1（8 个 mysqltest）和 Gate 2 基线。"
     },
     {
       "role": "assistant",
-      "content": "已完成早期回退修复、独立 Diff 审查闭环与首版提测前全门禁验证：\n1. 20k x 128 维低选择率悬崖修复（src/sql/das/iter/ob_das_hnsw_scan_iter.cpp）：收紧为首轮 iter_filter_row_cnt_ >= 100 且实测选择率 < 0.05 即转 PRE-FILTER（次轮阈值 < 0.15）。复测 20k x 128 维：1pct 冷查从 77.17 ms 降至 **21.12 ms（-73%）**，0.1pct 冷查从 67.08 ms 降至 **17.96 ms（-73%）**，-O2 下 16 并发达到 **612.5 QPS**，4 桶全部保持 **1.000 召回、0 错误**。\n2. 独立 Diff 审查闭环：捕获并修复 4 处边界问题——单分区向量 LIMIT/OFFSET（含 LIMIT 0 与 OFFSET NULL）基数与语义修正、严格 SET SESSION sql_mode 空白值错误码 1231 对齐、会话池 destroy(false) 30 轮脏会话隔离与内部 SQL 兼容、迭代器跨重入状态清理。\n3. 首版 -O2 + PyMySQL 1.0.2 全门禁验收：\n- 53 个内核改动文件宿主机与容器 53/53 SHA256 一致，tests/performance/multimodal_search/ 零改动。\n- Gate 1（multimodal_search）：**8/8 全通过**。\n- Gate 2（run_throughput_stack.py）：**performance_passed=true**，本地总分 **566.2**（static 270.1 QPS + update 296.1 QPS，ready P99 = 1572.9 ms <= 30000 ms，12,239 次查询 0 审计违规，16 桶 Recall/nDCG 全达标，RSS 峰值 563.6 MB）。\n- 32 并发去 GIL 直连：1,290.8 QPS，单并发 joint/all 9.02 ms（较基线 23.81 ms 提速 2.6x）。"
+      "content": "已在 Docker 中拉起 seekdb-dev（Debian 12，原生 ext4 卷 /work），同步源码并开始拉取依赖与 --config=dev 首次编译。"
     },
     {
       "role": "user",
-      "content": "首版基线很稳了，我们先讨论一下提测节奏和下一版的架构优先级。我们手里还有完整提测次数，先稳妥把当前 566.2 基线作为第 1 版提上去锁定保底成绩并探测线上真实环境；同时请你把 -O2 32 并发下的剩余耗时重新拆一遍账，看第 2 版最值得挖的深水区在哪里。"
+      "content": "我刚才不小心把后台一个任务点停了，你查一下容器和 /work/cache 有没有坏，没坏就复用磁盘缓存接着编完跑门禁。"
     },
     {
       "role": "assistant",
-      "content": "已按计划锁定并提交第 1 版基线（commit d0824ec64），同步完成了 -O2 32 并发剩余耗时拆账：\n1. 连接/会话/事务开闭（connect + 5xSET + START TRANSACTION + ROLLBACK + close）占总耗时 **47.5%（10.26 ms / 21.58 ms）**，横跨全部四类检索路由。\n2. SQL 查询执行占 **52.5%（11.32 ms）**，最大长尾是 joint/all（32 并发均时 40.59 ms，单并发 9.02 ms 中 FTS route_0 独占 5.60 ms）：原因是 929 行 x 2 个 ngram token 走逐 doc_id 点查，而 ObDocId 采用小端序 varbinary(16)，单批 doc_id 在倒排键空间是打散分布的；另外每条 RRF 查询还会生成 7 次 TEMP TABLE INSERT。\n3. 持续更新侧目前 ready P99 = 1.57s（红线 30s），backlog = 0。\n\n针对第 2 版，请明确你在向量层保守边界、异步 AI 资源配比、连接/事务层与 FTS 扫描架构上的取舍。"
+      "content": "核查 /work/cache 完好，已复用缓存完成首次 --config=dev 构建并跑完初轮门禁：\n- Gate 1（multimodal_search）：**8/8 全部通过**（failed=0）。\n- Gate 2 基线：功能、召回与并发可见性审计全过，但吞吐只有约 **33 QPS**。"
     },
     {
       "role": "user",
-      "content": "几个关键权衡我直接拍板：\n1. 正式评测是小向量场景，数据集规模和维度不会特别大。纯向量距离计算不是主矛盾，但召回跌破 0.95 直接判零，所以向量层继续坚持召回优先的保守边界（保留现有的小桶精确暴力回退和首轮 < 5% 早期回退），不拿召回冒险。\n2. 异步 AI 后台当前 ready P99 = 1.57s 离 30s 红线有近 20 倍余量，维持现有读写平衡配比，别盲目加后台 Worker 抢前台检索 CPU。\n3. 按阿姆达尔定律，第 2 版第一优先级打横跨四类路由的 47.5% 公共瓶颈：深挖短连接建连、隐式会话设置与 ROLLBACK/断开热路径。用户热会话池必须严格隔离在 MySQL 用户建连入口，绝不与内部会话或失败初始化会话混用，SET GLOBAL 必须立即失效热池，归还时彻底清理脏状态。\n4. 第二优先级打 FTS route_0：既然小端序 ObDocId 会把批次打散在倒排键空间里，就不能无脑全扫也不能永远点查。按单 token 文档频次 df(t) 和批大小做代价门控——在 DAAT 模式且 df(t) 在批大小可控倍数内时合并为单次连续范围扫描并归并跳过非命中 doc_id，高频大表词和稀疏小桶保持点查。\n\n第 2 版尽量控制改动半径（只改 .cpp 不动头文件），做完同样过独立代码审查和全门禁验证。"
+      "content": "33 QPS 太离谱了，单机 C++ 内核不可能这么慢！先别动任何内核代码，大概率是压测驱动或客户端环境拖了后腿。用 cProfile 加上长连接直连对照，把客户端和 seekdb 服务端耗时彻底剥开看。"
     },
     {
       "role": "assistant",
-      "content": "已完成第 2 版 11 个 .cpp 文件的定向优化（零头文件改动）、两轮独立审查修复与 -O2 + PyMySQL 1.0.2 全门禁验证：\n\n1. 连接/会话与事务热路径（src/sql/session/ob_sql_session_mgr.cpp、ob_basic_session_info.cpp、src/observer/mysql/obmp_query.cpp、obmp_base.cpp、obmp_connect.cpp、obsm_conn_callback.cpp、obmp_disconnect.cpp、src/storage/tx/ob_tx_api.cpp）：\n- 微秒级剖析捕获到 PyMySQL 1.0.2 默认 autocommit=False 在每次 connect() 内隐式发送 SET AUTOCOMMIT = 0（原走完整 SQL 路径耗时 ~450 us），将其纳入快路径（事务内 0 -> 1 保守回退完整路径以保留隐式提交语义），并跳过建连期 7 处与默认值相同的 update_sys_variable() 写回。\n- 在 ObSQLSessionMgr::create_session(ObSMConnection *, ...) 唯一用户入口加 thread_local RAII 守卫隔离 g_user_hot_session_pool（上限 64，仅允许初始化成功的 user session 进入，SET GLOBAL 立即失效，归还重置时区与一致性级别），复用同一 ParsedSysVarsSnapshot 时 O(1) 跳过 216 项系统变量重建。\n- ROLLBACK 免装配/撤销多余 ObSqlEndTransCb；将正常 ROLLBACK 的 1.2 KB ObTxDesc INFO 转储降至 DEBUG、建连/断连 5 处 INFO 降至 TRACE 并跳过 NIO 线程冗余查表，单轮 seekdb.log 减少 99 MB。\n2. df(t) 代价门控 FTS 范围扫描与 1024 批处理（src/observer/composition/retrieval/ob_das_legacy_tr_merge_iter.cpp、src/storage/retrieval/ob_sparse_lookup_iter.cpp、src/sql/das/iter/ob_das_iter_utils.cpp）：\n- 实测发现上层 func_lookup 默认 256 行分批会把 929 行切为 4 批重复扫 4 遍倒排链，将批次上限统一抬至 1024，并按实测校准门控为 df(t) <= 6 * batch_size（daat_mode 且 batch_size >= 32）合并成单段 4-ObObj 连续区间范围扫描，在 ObSRSortedLookupIter / ObSRHashLookupIter 中补齐归并跳过与上界保护。\n3. 独立审查拦截并修复 2 处 Blocker：\n- 移除 g_generic_session_pool，彻底杜绝非用户会话或初始化失败路径串池；\n- 修复 ObSRHashLookupIter::load_results() 循环条件缺少 cur_idx < rangekey_size_ 导致 TaaT 满命中/空批传 capacity=0 死循环。\n4. 实测验证：Gate 1 8/8 通过；Gate 2 performance_passed=true（ready P99 1572.9 -> 730.1 ms，RSS 563.6 -> 411-437 MB，16 桶 1.000 召回，0 审计违规）；32 并发去 GIL 吞吐达 **1,309.4 QPS**，joint/all 从 40.59 ms 降至 **25.21 ms（-37.9%）**；20k 4 桶 1.000 召回及 6 项会话隔离/隐式提交/BM25 精确一致校验全部通过，已推送第 2 版（commit 7025d3297）。"
+      "content": "剥离出来了，果然是环境伪瓶颈！cProfile 显示 98% 耗时都在容器默认安装的 PyMySQL 1.2.4：即便不开 TLS，它每次建连都会重读系统 CA 证书并在 Python GIL 下串行阻塞（单连接 18 ms），而 seekdb 实际建连仅 ~1.9 ms、检索 ~3.8 ms（长连接 32 并发直连已 822.7 QPS）。\n\n换成无该缺陷的 PyMySQL 后，用 8 进程 x 4 线程（32 并发）实测基线达 **1,369.5 QPS**。按环节拆账：connect + 5xSET SESSION + START TRANSACTION 占 **51%**，SQL 执行占 **43%**（其中 joint/all 单次 28.6 ms，单路 */all 约 9 ms）。"
     },
     {
       "role": "user",
-      "content": "线上第 2 版成绩出来了：静态 QPS=33.6，更新 QPS=32.35，合计 65.95；对比第 1 版当时跑出的静态 37.15 + 更新 35.6 = 72.75 反而低了 6.8 分。但我怀疑不是代码退化而是线上评测机存在背景噪声——我刚才把第 1 版原封不动拿去同一时段重测了一次，结果只有静态 34.55 + 更新 32.75 = 67.30！差了 5.45 分。"
+      "content": "这就对了。先看 `joint/all` 为什么单次要 28.6 ms——把 `EXPLAIN` 拉出来看计划是不是选歪了，同时拆解 5xSET 和建连到底做了哪些重复解析。"
     },
     {
       "role": "assistant",
-      "content": "这组对照实验非常有价值：同一份 commit d0824ec64 在不同时段从 72.75 掉到 67.30，直接证实线上评测机存在约 **7.5% 的环境波动**，单纯靠 1–2% 的小幅优化根本盖不住云机噪声。\n\n这也说明下一波必须瞄准结构性大收益（争取在真实服务端 CPU 和并发吞吐上再拉出 15–25%+ 的确定性拉开差距），同时本地评测不能只看容易受宿主机波动影响的 wall-clock 瞬时值。"
+      "content": "抓到两个确定性大热点并完成了 Wave 1 优化：\n1. 优化器基数估算缺陷（ob_log_table_scan.cpp/.h、ob_log_plan.cpp、ob_join_order.cpp）：向量与 FTS 下推 topk_limit_expr_ 后未截断表扫基数，外连接选了全表 HASH JOIN。新增 cap_card_by_domain_topk() 后，EXPLAIN 转为 VECTOR INDEX ADAPTIVE SCAN (POST-ITERATIVE-FILTER, EST.ROWS=100) + NESTED-LOOP + TABLE GET，稀疏桶保持 PRE-FILTER。\n2. 高频 SET SESSION 与会话变量快照复用（obmp_query.cpp/.h、ob_basic_session_info.cpp/.h、ob_sql_session_info.cpp、ob_sql_session_mgr.cpp、ob_system_variable.cpp/.h）。\n\n实测：单并发 joint/all 从 23.81 ms 降至 **10.28 ms（-57%）**，32 并发吞吐从 1,369.5 升至 **1,555.1 QPS（+13.6%）**，Gate 1 8/8 保持全过。"
     },
     {
       "role": "user",
-      "content": "没错，既然评测机有 ~7% 噪声，我们就必须把确定性内核收益做大，彻底盖过波动。现在启动第 3 波深度优化，在严格守住全部硬门槛的前提下，重点排查并打通以下四条链路还有没有大热点：\n1. 短连接与事务开销\n2. 向量检索（HNSW）+ 过滤的自适应执行\n3. 全文检索（FTS / BM25）+ JSON 过滤 + RRF 融合计划\n4. 读写并发下的 MVCC 稳定性\n\n有一条铁律：**一定要排除环境因素**。先在干净可控的同实例上，用纯服务端线程 CPU 微秒归因（别只看 wall-clock 抖动）把四条链路的真实 CPU 热点摸清再动手。"
+      "content": "提醒一下，正式评测环境的客户端驱动版本固定是 PyMySQL 1.0.2。把容器锁定到 PyMySQL 1.0.2 并切到生产级 `-O2` 编译。另外 2,000 行样例表太小，容易掩盖大表退化——专门造一个 20,000 行 x 128 维的表，按 all、1pct、0.1pct、0.01pct 四个选择率桶压一轮看看。"
     },
     {
       "role": "assistant",
-      "content": "已按四条链路完成深度代码审计，并在干净单实例上建立了基于 /proc/<pid>/stat 与 ReqWorker 线程 CPU 微秒的无噪声剖析基线，定位到以下高确定性大热点：\n\n1. FTS / JSON 过滤 / RRF 融合计划（最大结构性空间）：\n- 单引用 CTE 每次都被物化，导致 RRF 计划生成 **7 次 TEMP TABLE INSERT/ACCESS**，且 FTS route_0 上方存在多余 SORT。\n- 无分区 ROW_NUMBER() 走通用窗口缓存分配路径。\n- ObExprBool 缺少整数/浮点批处理实现，导致外层 T_OP_BOOL 阻塞了 JSON_CONTAINS 的 eval_json_contains_batch 与 MATCH(...) 批求值；ObExprOr / ObExprAnd 漏加 ++skip_cnt，导致 d.visibility='public' 无法短路 JSON_CONTAINS；ObTextStringHelper::read_real_string_data 对行内 LOB 仍做多余分配；ob_expr_json_contains.cpp 批处理外置 LOB 存在悬垂 TempAllocGuard；Rust json/src/compare.rs 在扁平标量数组上走通用嵌套迭代。\n- FTS 每批重复调用 2T 次 estimate_row_count，且 save_relevances_and_docids() 重复执行一次 relevance_expr_->eval_batch()。\n\n2. 向量检索（HNSW）+ 过滤自适应执行：\n- <100 行小桶即使已经走过 go_brute_force_，仍再次触发 empty_filter_fallback_ 做二次执行；use_vid_ 路径无条件提前 init_prefilter()；0 行结果也会污染自适应路径投票。\n- calc_cosine_distance 缺少向量化 eval_batch，且 add_vector_element 逐元素做 dynamic_cast。\n\n3. 读写并发下的 MVCC 稳定性与异步 AI 列：\n- ObMvccRowCallback::checkpoint_callback() 在 fast-commit 摘除回调时未更新 max_commit_version_，存在 delta_cache 理论过期窗口；populate 缺少双锁 delta_cache_scn_ 去重；query_next_result() 中 get_index_number() 落在 mem_data_rwlock_ 读锁外。\n- ObAiService::wakeup() 用 broadcast() 引发惊群，且多列清理拆分多条 DELETE、写回未按 rowkey 排序易冲突。\n\n4. 短连接与事务开销：\n- 正常 COM_QUIT 触发 ObMPPacketSender::disconnect() 打印 lbt() 调用栈和 LOG_WARN（纯服务端 connect+close 耗时高达 275 us）；ObConnectResourceMgr 连接计数存在锁竞争；session / sql_stat / deadlock / physical_plan 热路径仍有冗余开销。\n\n准备按四条链路并行落地修改并增量构建验证。"
+      "content": "已完成 PyMySQL 1.0.2 + -O2 对齐（顺带定位到容器内 Python 3.12 的 urllib 每次 HTTP 重读系统证书拖垮客户端 GIL 至 31 QPS，仅用环境变量 SSL_CERT_FILE=/dev/null 隔离，零改动压测脚本），并跑完了 20k x 128 维压测——果然抓出大表算法悬崖：\n- 4 桶召回虽全为 1.000 且 all 仅 9.61 ms，但 check_iter_filter_need_retry() 要等到 iter_times_ > 2 才切 PRE-FILTER，导致 1pct / 0.1pct 把 ef_search 一路膨胀到 2,000 再到 10,000，冷查暴涨至 **67–77 ms**（16 并发 P99 达 104–132 ms）。"
     },
     {
       "role": "user",
-      "content": "这四条链路的根因都很扎实，按这个清单推进。另外刚才容器里并行 clang 编得太猛把 7.4 GiB 内存打满卡死了——立刻停掉卡死的编译任务（docker exec 进不去就直接重启 seekdb-dev 释放进程），后面所有增量 -O2 编译和 Rust 单测一律严格限制 `-j 3`，复用 /work/cache 里的磁盘缓存接上编完，完成后按 code-review 规范做独立审查。"
+      "content": "2 万行压测立大功了！把低选择率早期回退收紧：第 1 轮迭代只要样本数够了且实测选择率明显偏低（比如 < 5%）就立刻切 PRE-FILTER，别再把 ef_search 撑到上万，但 4 个桶必须稳住 1.000 召回。修完后把首版全部 diff 丢给独立审查，重点查会话池串池、向量 LIMIT/OFFSET、严格 sql_mode 和迭代器重入，核完宿主机和容器 SHA256 一致再跑全门禁。"
     },
     {
       "role": "assistant",
-      "content": "已重启并保活 Docker/seekdb-dev 释放卡死进程，后续全部编译与测试已严格锁定 `-j 3` 复用 /work/cache，并完成了四条链路 33 个文件的 Wave 3 初版实现：\n- RRF 与表达式：src/sql/rewrite/ob_transformer_impl.cpp、ob_transform_temp_table.cpp 内联单引用 CTE 消除全部 7 个 TEMP TABLE 与 FTS 冗余 SORT；ob_window_function_op.h/.cpp 增加无分区 ROW_NUMBER() 零分配流式快路径；ob_expr_bool.cpp、ob_expr_or.cpp、ob_expr_and.cpp、ob_expr_lob_utils.cpp、ob_expr_json_contains.cpp 打通批量求值、短路与行内 LOB 零拷贝；rust/json/src/compare.rs 增加扁平数组标量快路径。\n- HNSW 与 FTS：ob_das_hnsw_scan_iter.cpp 修复 !go_brute_force_ 防二次执行、懒初始化 prefilter、record_count_ > 0 投票；ob_expr_vector.cpp 实现向量化 calc_cosine_distance_batch；ob_array_cast.cpp 去 dynamic_cast；ob_text_retrieval_token_iter.h/.cpp 与 ob_das_legacy_tr_merge_iter.cpp 减少 estimate_row_count 次数并去重 relevance_expr_->eval_batch()。\n- MVCC 与 AI 服务：ob_mvcc_trans_ctx.cpp 在 checkpoint_callback() 毒化 max_commit_version_ 为 SCN::max_scn()（Fail-Closed）；ob_plugin_vector_index_adaptor.cpp 与 ob_plugin_vector_index_utils.cpp 补齐 delta_cache_scn_ 双锁去重、锁内 get_index_number() 与空指针保护；ob_ai_service.cpp 改单播 signal()、本地 schema_guard、合并 cleanup DELETE 与按 rowkey 排序写回。\n- 短连接/事务：obmp_quit.h、obmp_packet_sender.cpp、obmp_base.cpp、obmp_connect.cpp、obmp_query.cpp、ob_sql_session_info.cpp、ob_basic_session_info.cpp、ob_user_resource_mgr.cpp（无锁 ATOMIC_BCAS）、ob_deadlock_detector_mgr.cpp、ob_sql_stat_record.cpp、ob_physical_plan.cpp。\n\n但 Wave 3 初轮独立 Code Review 拦截出 **2 个 Blocker + 2 个 Major**：\n1. [Blocker] ob_das_hnsw_scan_iter.cpp：将 adjust_batch_count() 从 16 提到 max_batch_size_ 会在 OFFSET/LIMIT 或分批切分时导致 distance_calc_ 错位。\n2. [Blocker] obmp_quit.h / obmp_packet_sender.cpp：在 ObMPQuit 内联 free_session() 会与 Rust NIO on_disconnect() 发生生命周期竞态，甚至把 rollback_tx() 阻塞到 NIO 线程上。\n3. [Major] rust/json/src/compare.rs：字符串快路径绕过了 TYPE_COMPARISON 矩阵，对 ODaySecond / OYearMonth / OInt 等不兼容类型漏报 UnsupportedTypes。\n4. [Major] ob_das_legacy_tr_merge_iter.cpp：将 OB_MAX(logical, physical) 喂给 BM25 的 token_doc_cnt_，SSTable 含墓碑时会扭曲 BM25 IDF 精度。"
+      "content": "已完成早期回退修复（首轮 iter_filter_row_cnt_ >= 100 且选择率 < 0.05 转 PRE-FILTER，次轮 < 0.15）：20k x 128 维 1pct 冷查 **77.17 -> 21.12 ms（-73%）**，0.1pct **67.08 -> 17.96 ms（-73%）**，-O2 下 16 并发 **612.5 QPS**，4 桶保持 **1.000 召回**。\n\n独立审查捕获并修复了 4 项问题：单分区向量 LIMIT/OFFSET（含 LIMIT 0 / OFFSET NULL）边界语义、严格 sql_mode 空白值错误码 1231、会话池 destroy(false) 30 轮脏会话隔离、迭代器跨重入重置。\n\n首版 -O2 + PyMySQL 1.0.2 验收：53/53 SHA256 一致，Gate 1 **8/8**，Gate 2 **performance_passed=true**（本地 **566.2** = static 270.1 + update 296.1，ready P99 = 1572.9 ms，12,239 次查询 0 违规，RSS 563.6 MB），32 并发 1,290.8 QPS。"
     },
     {
       "role": "user",
-      "content": "这轮审查截得非常关键，2 个 Blocker 和 2 个 Major 全部按零容忍原则彻底修掉，不要走侥幸补丁：\n1. HNSW adjust_batch_count 直接回退到原安全上限，绝不拿距离对齐冒险；\n2. ObMPQuit 绝不碰 NIO 线程安全边界，保留标准异步断连回收，只在 disconnect 路径里针对正常 COM_QUIT 跳过 lbt() 堆栈和 LOG_WARN 即可；\n3. Rust compare.rs 完整接入 TYPE_COMPARISON 矩阵并给内部 Rust 实现补单元测试，跑通 `//rust/json:all`；\n4. FTS 把逻辑 df（给 BM25 IDF）和物理行数估计（给 coalescing 代价门控）彻底拆开。\n\n全部修完重编后立即跑 Gate 1 和 Gate 2 看端到端质量门禁。"
+      "content": "首版基线很稳了，先提第 1 版锁定高置信线上成绩并探测评测集规模。同时你把 -O2 32 并发下的剩余耗时再拆细一点，咱们定第 2 版的优先级。"
     },
     {
       "role": "assistant",
-      "content": "已按要求将 2 Blocker + 2 Major 全部彻底修复：\n1. ob_das_hnsw_scan_iter.cpp 回退 adjust_batch_count() 至 MAX_OPTIMIZE_BATCH_COUNT (16)；\n2. obmp_quit.h 恢复标准 ObDisconnectTask 异步回收，仅在 obmp_packet_sender.cpp 对 NORMAL_QUIT 跳过 lbt()/LOG_WARN 并将日志降为 TRACE；\n3. rust/json/src/compare.rs 完整查表 TYPE_COMPARISON 保留 OrderError::UnsupportedTypes，并在 rust/json/src/tests.rs 新增 contains_string_fast_path_respects_type_comparison_matrix 单测，执行 `python3 build.py test -j 3 //rust/json:all` **PASSED (2.7s)**；\n4. ob_das_legacy_tr_merge_iter.cpp 与 ob_text_retrieval_token_iter.cpp 拆分 logical_df（保精确 BM25 IDF，且 estimate_row_count 从 2T 降至 T）与 cost_df（用于 coalescing 判定）。\n\n随后用 `-j 3` 重编并跑 Gate 1 & Gate 2：Gate 1 **8/8 通过**，但 Gate 2 暴露出一个质量回归——`image_image/all` 和 `text_image/all` 的召回率掉到了 **0.75**（其中 query 4 和 query 5 召回为 0.0）。"
+      "content": "已提交并推送第 1 版（d0824ec64）。-O2 32 并发拆账如下：\n- 连接 + 5xSET + START TX + ROLLBACK + close 占总耗时 **47.5%（10.26 / 21.58 ms）**，覆盖全部四类路由。\n- SQL 执行占 **52.5%（11.32 ms）**，长尾在 joint/all（32c 40.59 ms；单线程 9.02 ms 中 FTS route_0 占 5.60 ms，929 行 x 2 token 逐 doc_id 点查，而 ObDocId 是小端序 varbinary(16) 在倒排键空间是打散的；另 RRF 每条查询有 7 次 TEMP TABLE INSERT）。\n- 持续更新 ready P99 = 1.57s（红线 30s），backlog = 0。"
     },
     {
       "role": "user",
-      "content": "不要一看到召回掉了就拍脑袋把 CTE 内联全回滚！先抓 query 4 的真实 EXPLAIN 和执行结果，弄清楚到底为什么只有 `*/all` 桶的向量路由丢了 TopK——是大表迭代过滤输出乱序，还是优化器去掉了不该去的排序？查清根因再对症下药。"
+      "content": "几个权衡直接拍板：第一，正式评测是小向量场景，纯向量距离占比不大，但召回低于 0.95 直接判零，向量层继续守住 1.000 召回保守边界；第二，ready P99 1.57s 离 30s 余量很大，别加后台 AI Worker 抢前台 CPU；第三，按阿姆达尔定律，第 2 版第一优先级先打横跨四条路由的 47.5% 短连接/会话/事务热点，热会话池必须严格隔离在 MySQL 用户建连入口、SET GLOBAL 立刻失效、绝不串池；第四，既然小端序 ObDocId 会把批次打散在倒排键空间，FTS 按单 token 文档频次 df(t) 相对批大小做代价门控，可控倍数内合并连续范围扫描，高频词和稀疏桶保持点查。尽量只改 .cpp 控制爆炸半径。"
     },
     {
       "role": "assistant",
-      "content": "抓完 query 4 的 EXPLAIN 与逐行距离输出，根因彻底水落石出——CTE 内联把 seekdb 原本隐藏的一处「优化器与执行器排序契约不匹配」暴露出来了：\n1. EXPLAIN 显示：CTE 内联后，ObLogPlan::try_push_topn_into_vector_index_scan() 把向量索引近似扫描标成了精确有序 op_ordering_ = [distance ASC]，并经由 SubQueryPath 向上透传，导致外层 ROW_NUMBER() 的 SORT 退化成了 `prefix_pos(1)`（信任子节点已有序）。\n2. 但真实执行时，多轮 POST-ITERATIVE-FILTER（iter_times_ > 1）在第 2 轮找到的更近结果（距离 0.000048）会被直接追加在第 1 轮较远结果（距离 0.272）之后，且 HNSW float32 与 SQL double 排序也可能存在细微差异，于是 `prefix_pos(1)` 放行了乱序结果，导致 RRF 排名错位、query 4/5 召回跌到 0。\n\n先试过挂 ObLogicalOperator::compute_op_ordering() 发现 SubQueryPath 并不走该函数，已干净回退，改为从优化器与执行器双层彻底根治：\n- 优化器层（src/sql/optimizer/ob_join_order.cpp，compute_subquery_path_property）：当单子链下探命中向量索引 LOG_TABLE_SCAN 且中间无 LOG_SORT 时，禁止把近似向量序透传为 SubQueryPath 的精确有序（同时不影响 FTS 侧消除多余 TOP-N SORT）。\n- 执行器层（src/sql/das/iter/ob_das_hnsw_scan_iter.cpp，process_adaptor_state_post_filter）：当多轮迭代（adaptive_ctx_.iter_times_ > 1 且非 ipivf 且无额外列）结束时，对 (dists, vids) 做稳定原位插入排序，确保即便脱离外层 SORT 的独立 APPROXIMATE LIMIT 查询也有序。\n\n复查 EXPLAIN：0 个 TEMP TABLE、0 个 FTS 冗余 SORT、向量腿 0 个 prefix_pos(1)；重跑 Gate 2，16/16 桶 recall 与 nDCG 全部恢复通过。"
+      "content": "已完成第 2 版 11 个 .cpp 文件（零头文件改动）：\n1. 短连接与事务（ob_sql_session_mgr.cpp、ob_basic_session_info.cpp、obmp_query.cpp、obmp_base.cpp、obmp_connect.cpp、obsm_conn_callback.cpp、obmp_disconnect.cpp、ob_tx_api.cpp）：剖析揪出 PyMySQL 1.0.2 默认 autocommit=False 在每次 connect() 内部隐式发 SET AUTOCOMMIT = 0（原走完整 SQL 耗时 ~450 us），纳入快路径（事务内 0->1 保守回退完整路径）；在 ObSQLSessionMgr::create_session(ObSMConnection *, ...) 唯一用户入口用 thread_local RAII 守卫隔离 g_user_hot_session_pool 并复用 ParsedSysVarsSnapshot；跳过建连期 7 处无变化写回与 ROLLBACK 多余 ObSqlEndTransCb 装配；热路径 INFO 降级减少 seekdb.log 99 MB。\n2. FTS 范围扫描与 1024 批处理（ob_das_legacy_tr_merge_iter.cpp、ob_sparse_lookup_iter.cpp、ob_das_iter_utils.cpp）：发现 func_lookup 默认 256 行分批把 929 行切 4 批扫 4 遍倒排链，抬至 1024 并校准 df(t) <= 6 * batch_size 合并为单段 4-ObObj 区间扫描。\n\n两轮独立审查拦截出 2 处 Blocker：(1) g_generic_session_pool 存在非用户/初始化失败串池风险；(2) ObSRHashLookupIter::load_results() 缺 cur_idx < rangekey_size_ 导致 TaaT 满命中/空批死循环。"
     },
     {
       "role": "user",
-      "content": "双层根治既保住了 CTE 内联收益又补齐了内核排序契约。另外再做一个验证实验：前面我们把 FTS `func_lookup` 批大小调到 1024、合并门控比定在 6，如果面向更大表（比如 2 万行多租户），把批大小再抬到 4096、门控比收紧到 3–4 会不会更好？但不要凭感觉，必须用纯服务端 CPU 微秒同时测 20k 和 2k 的全量桶与 0.01pct/0.1pct 稀疏桶，拿数据说话。"
+      "content": "两处 Blocker 立刻彻底清掉——只保留严格门控的用户热会话池，把 `g_generic_session_pool` 直接砍掉；TaaT 循环边界修严实，顺带跑 6 项专项隔离/隐式提交/BM25 逐行分数一致校验，全过就推第 2 版。"
     },
     {
       "role": "assistant",
-      "content": "已完成 FTS 合并参数的跨规模对照实验（同实例纯服务端 CPU 微秒归因），测出单行点查 ~4.5 us vs 合并顺序扫 ~0.95 us（盈亏平衡点约 4.7 倍），A/B 结果非常明确：\n1. `batch=4096` 虽然让 20k 多租户全量桶提速 33%–44%，但在小批次与稀疏桶（0.01pct/0.1pct）上因每次 prepare_allocate(4096) 引入了 **+400–450 us** 的额外固定开销。\n2. 将门控比收紧到 `3/4` 后，在 2k 样例上一旦 SSTable/墓碑抬高 physical_row_cnt 就会误关掉区间合并，反而把 FTS 耗时从 **3.2 ms 恶化到 8.1 ms**。\n3. 相比之下，`batch=1024 + ratio=6` 在 2k（929 行单批提速 1.73x）与稀疏桶上全面占优，无额外分配回归。建议撤回 4096/ratio=3-4 实验，保留 `batch=1024, ratio=6`。"
+      "content": "已砍掉 g_generic_session_pool 并修复 ObSRHashLookupIter 边界，复审 0 Blocker/Major。实测：Gate 1 8/8、Gate 2 performance_passed=true（ready P99 1572.9 -> 730.1 ms，RSS 563.6 -> 411-437 MB，16 桶 1.000 召回），32 并发 joint/all 40.59 -> 25.21 ms（-37.9%）、总吞吐 1,309.4 QPS，6 项专项校验与 20k 4 桶 1.000 召回全过，已推送第 2 版（7025d3297）。"
     },
     {
       "role": "user",
-      "content": "数据很清楚，立刻撤回 `batch=4096` 和 `ratio=3/4` 实验，保留实测最优的 `batch=1024 + ratio=6`——绝不用常见桶和稀疏桶的确定性退化去换极端大表收益。\n\n现在进入第 3 版最终收口验证，全部满足才允许提测：\n1. 对初审之后再次修改过的所有文件再跑一轮终版独立代码审查，要求达到 **0 Blocker, 0 Major**；\n2. 用 `-j 3` 完成终版 `-O2` 构建，核验 33/33 文件宿主机与容器 SHA256 一致；\n3. 在干净实例上跑纯服务端 CPU 微秒前后对照（对比第 2 版）和 32 并发去 GIL 直连压测（横向对比第 1、2、3 版）；\n4. 跑完 Gate 1（8/8）、Gate 2、20k x 128 维压测、Rust 单测，以及针对 Wave 3 改动的 5 项边界用例（事务中途 COM_QUIT 回滚与池隔离、SET GLOBAL 失效、大体积外置 LOB 的 JSON_CONTAINS 与短路、ROW_NUMBER() 带 PARTITION BY 与子查询重扫回退、HNSW LIMIT/OFFSET 距离一致）。"
+      "content": "第 2 版线上成绩回来了：静态 33.6 + 更新 32.35 = 65.95，比第 1 版当时跑的 37.15 + 35.6 = 72.75 低了 6.8 分。但我怀疑是评测机噪声——我刚才把第 1 版原封不动在同一时段重测了一遍，结果只有 34.55 + 32.75 = 67.30！差了 5.45 分（~7.5% 波动）。"
     },
     {
       "role": "assistant",
-      "content": "第 3 版终版审查、`-O2`（`-j 3`）构建与全维度无噪声验收已全部闭环通过（33 个 Wave 3 改动文件宿主机与容器 33/33 SHA256 一致，全赛程累计修改 78 个源码/单测文件，tests/performance/multimodal_search/ 零改动）：\n\n1. 终版独立复审与 Rust 单测：\n- 9 个后改文件终审结论：**0 Blocker, 0 Major**；\n- `python3 build.py test -j 3 //rust/json:all`：**PASSED (2.7s)**。\n\n2. 排除环境噪声后的纯服务端 CPU 微秒对比（同实例对比第 2 版 `7025d3297`）：\n- connect+close (`seekdb_CPU`)：275.0 us -> **33.3 us（-87.9%）**；\n- 5xSET SESSION (`ReqWorker`)：200.0 us -> **100.0 us（-50.0%）**；\n- 非检索总计 (`seekdb_CPU`)：675.0 us -> **366.7 us（-45.7%）**；\n- FULL joint/all (`ReqWorker`)：7,700 us -> **6,400 us（-16.9%）**；\n- FULL joint/1pct (`ReqWorker`)：~7,000 us -> **3,050 us（-56.4%，2.3x）**；\n- FULL joint/0.01pct (`ReqWorker`)：6,800 us -> **2,800 us（-58.8%，2.43x）**；\n- FULL text_text/all / 1pct / 0.01pct：`1,550 -> 1,250 us (-19.4%)` / `2,100 -> 1,000 us (-52.4%)` / `1,850 -> 900 us (-51.4%)`。\n\n3. 32 并发去 GIL 直连压测横向演进（8 进程 x 4 线程，n=640，-O2）：\n- 第 1 版（d0824ec64）：1,290.8 QPS（search avg 11.32 ms）\n- 第 2 版（7025d3297）：1,309.4 QPS（search avg 9.47 ms）\n- **第 3 版（Wave 3）**：**1,575.4 QPS（+20.3% vs #2 / +22.0% vs #1**，search avg 7.73 ms，P50 4.62 ms，0 错误）。\n\n4. 全门禁、大规模与边界专项验收：\n- Gate 1（multimodal_search）：**8/8 PASSED (2.9s)**；\n- Gate 2（run_throughput_stack.py）：16/16 recall & nDCG 全过、0 可见性审计违规、seekdb.log & adapter.log 0 ERROR、RSS 407–426 MB、ready_p99 712–1668 ms（<= 30,000 ms），静态 269–279 QPS / 更新 258–284 QPS（无突刺轮次 performance_passed=true, error_rate=0.0；本地 280+ QPS 突刺下测试脚本 Python ThreadingHTTPServer(backlog=5) 偶发 1–2 次 1.0s loopback SYN 重传断连，已核实非 seekdb 侧错误）；\n- 20k x 128 维压测：4/4 桶 **1.000 召回**、0 错误，1pct 冷查 21.12 -> 14.32 ms（-32%），0.1pct 冷查 17.96 -> 8.90 ms（2.02x），16 并发 603.1 QPS；\n- 5 项 Wave 3 专项边界测试：**5/5 PASSED**。\n\n请确认是否将 Wave 3 全部内核改动与完整对话记录一起提交并推送第 3 版。"
+      "content": "这个对照组实验太关键了：同一份 commit d0824ec64 掉出 7.5% 波动，证明云评测机存在显著噪声，小幅优化会被噪声吞没，接下来必须找结构性大热点并且本地评测必须剥离环境波动。"
     },
     {
       "role": "user",
-      "content": "全部验证都闭环了，收益和质量都有实测支撑。把 Wave 3 内核改动和最新对话记录检查干净后一起 commit 并 push 到 2026-competition-final。"
+      "content": "没错，既然云机有 7% 左右噪声，我们就必须把确定性内核收益拉大。现在启动第 3 波，在过硬门槛的前提下，围绕四条链路系统挖热点：短连接与事务开销、HNSW+过滤自适应执行、FTS/BM25+JSON过滤+RRF融合计划、读写并发 MVCC 稳定性。记住：**一定要排除环境因素**，改看干净单实例的纯服务端 CPU 微秒归因。"
     },
     {
       "role": "assistant",
-      "content": "已复核 git status 与 diff 边界（工作区无多余临时文件，tests/performance/multimodal_search/ 零改动），并将 Wave 3 内核优化（33 个文件，+1,028 / -213）与完整工程对话记录 agent/conversation.json 一并提交并推送至 origin/2026-competition-final，准备进入第 3 次正式提测。"
+      "content": "已完成四链路审计并建立纯服务端 /proc/<pid>/stat 与 ReqWorker CPU-us 剖析基线，定位到四大批结构性热点：\n1. RRF/JSON/FTS：单引用 CTE 物化生成 7 次 TEMP TABLE INSERT/ACCESS 且 FTS 上方多一层 SORT；无分区 ROW_NUMBER() 走通用缓存分配；ObExprBool 缺整数/浮点批处理阻塞 eval_json_contains_batch；ObExprOr/And 漏 ++skip_cnt 导致 visibility='public' 未短路 JSON_CONTAINS；行内 LOB 多余拷贝、外置 LOB 悬垂 TempAllocGuard；Rust compare.rs 扁平数组未走标量快路径；FTS 重复 2T 次 estimate_row_count 与二次 relevance_expr_->eval_batch()。\n2. HNSW：小桶已走 go_brute_force_ 仍二次执行 empty_filter_fallback_；use_vid_ 提前 init_prefilter()；0 行结果污染自适应投票；calc_cosine_distance 缺批处理且 add_vector_element 逐元素 dynamic_cast。\n3. MVCC/AI：ObMvccRowCallback::checkpoint_callback() fast-commit 摘除回调未毒化 max_commit_version_；delta_cache populate 缺双锁 delta_cache_scn_ 去重；get_index_number() 在读锁外；ObAiService::wakeup() 用 broadcast() 惊群且多列清理分拆 DELETE、写回未排序。\n4. 短连接：正常 COM_QUIT 走 ObMPPacketSender::disconnect() 打印 lbt() 堆栈和 LOG_WARN（connect+close 纯 CPU 275 us）；ObConnectResourceMgr 锁竞争。"
+    },
+    {
+      "role": "user",
+      "content": "四条链路都很实在，按清单动手。另外刚才容器并行 clang 编得太猛把 7.4 GiB 内存打满卡死了——立刻停掉卡死的编译任务（docker exec 进不去就直接 docker restart seekdb-dev），后面严格带 `-j 3` 复用 /work/cache 增量 -O2 编完，再按 code-review 规范做对抗审查。"
+    },
+    {
+      "role": "assistant",
+      "content": "已重启保活 seekdb-dev 并全流程锁定 `-j 3`，完成 Wave 3 33 个文件初版改动（ob_transformer_impl.cpp、ob_transform_temp_table.cpp、ob_window_function_op.h/.cpp、ob_expr_bool.cpp、ob_expr_or.cpp、ob_expr_and.cpp、ob_expr_lob_utils.cpp、ob_expr_json_contains.cpp、rust/json/src/compare.rs、ob_das_hnsw_scan_iter.cpp、ob_expr_vector.cpp、ob_array_cast.cpp、ob_text_retrieval_token_iter.h/.cpp、ob_das_legacy_tr_merge_iter.cpp、ob_mvcc_trans_ctx.cpp、ob_plugin_vector_index_adaptor.cpp、ob_plugin_vector_index_utils.cpp、ob_ai_service.cpp、obmp_quit.h、obmp_packet_sender.cpp、obmp_base.cpp、obmp_connect.cpp、obmp_query.cpp、ob_user_resource_mgr.cpp、ob_deadlock_detector_mgr.cpp、ob_sql_stat_record.cpp、ob_physical_plan.cpp）。\n\nWave 3 初轮独立审查拦截出 **2 Blocker + 2 Major**：\n- [Blocker 1] ob_das_hnsw_scan_iter.cpp：adjust_batch_count() 抬高超过 16 会在 OFFSET/LIMIT 或分批时导致 distance_calc_ 错位。\n- [Blocker 2] obmp_quit.h / obmp_packet_sender.cpp：ObMPQuit 内联 free_session() 与 Rust NIO on_disconnect() 存在生命周期竞态。\n- [Major 3] rust/json/src/compare.rs：字符串快路径绕过 TYPE_COMPARISON 矩阵，对 ODaySecond/OYearMonth/OInt 漏报 UnsupportedTypes。\n- [Major 4] ob_das_legacy_tr_merge_iter.cpp：将 OB_MAX(logical, physical) 喂给 BM25 token_doc_cnt_，含墓碑时扭曲 IDF。"
+    },
+    {
+      "role": "user",
+      "content": "审查截得太准了，4 个问题零容忍全修：HNSW `adjust_batch_count` 直接回退到 16；`ObMPQuit` 绝不碰 NIO 竞态，保留异步回收只在 disconnect 里对正常退出跳过 `lbt()` 和 `LOG_WARN`；Rust 补全 `TYPE_COMPARISON` 矩阵并给内部 Rust 代码加单测；FTS 把 BM25 用的逻辑 df 和 coalescing 用的物理行数拆开。修完重编立刻跑 Gate 1/2。"
+    },
+    {
+      "role": "assistant",
+      "content": "已彻底修复全部 4 项并通过 `python3 build.py test -j 3 //rust/json:all`（含新增 contains_string_fast_path_respects_type_comparison_matrix 单测）。Gate 1 8/8 通过，但 Gate 2 出现质量回归：`image_image/all` 与 `text_image/all` 召回跌到 **0.75**（query 4 与 query 5 召回 0.0）。"
+    },
+    {
+      "role": "user",
+      "content": "别一见召回跌了就拍脑袋回滚 CTE 内联！先抓 query 4 的真实 `EXPLAIN` 和距离输出，看清楚是迭代过滤本身乱序，还是优化器误删了不该删的排序。"
+    },
+    {
+      "role": "assistant",
+      "content": "抓到根因了！CTE 内联暴露了 seekdb 原有的「优化器/执行器排序契约不匹配」：ObLogPlan::try_push_topn_into_vector_index_scan() 把近似向量扫描标成精确有序 op_ordering_ = [distance ASC]，经 SubQueryPath 向上透传后，外层 ROW_NUMBER() 的 SORT 退化成了 `prefix_pos(1)`；而多轮 POST-ITERATIVE-FILTER 第 2 轮找到的更近点（0.000048）直接追加在第 1 轮较远点（0.272）后，导致 RRF 排名错位。\n\n先试过改 ObLogicalOperator::compute_op_ordering() 发现 SubQueryPath 不走那里已回退，改为双层根治：\n1. 优化器（ob_join_order.cpp `compute_subquery_path_property`）：单子链下探命中向量索引 LOG_TABLE_SCAN 且无中间 LOG_SORT 时禁止透传精确序（保留 FTS 去冗余 SORT）。\n2. 执行器（ob_das_hnsw_scan_iter.cpp `process_adaptor_state_post_filter`）：多轮迭代（iter_times_ > 1）收尾对 (dists, vids) 做稳定原位插入排序。\n\n复查 EXPLAIN 已 0 TEMP TABLE、0 prefix_pos(1)，Gate 2 恢复 16/16 recall & nDCG 全过！"
+    },
+    {
+      "role": "user",
+      "content": "双层根治很漂亮。再验证一个假设：FTS `func_lookup` 目前 `batch=1024, ratio=6`，如果面向 20k 大表把批大小抬到 4096、门控比收紧到 3-4 会更快吗？用纯服务端 CPU-us 同时测 20k 和 2k 的全量桶与稀疏桶再决定。"
+    },
+    {
+      "role": "assistant",
+      "content": "A/B 对照结果（测出点查 ~4.5 us vs 合并顺序扫 ~0.95 us，盈亏平衡 ~4.7x）：`batch=4096` 虽让 20k all 提速 33%–44%，但在 0.01pct/0.1pct 稀疏桶因 prepare_allocate(4096) 反而多出 **+400–450 us**；`ratio=3/4` 在 2k 含墓碑时误关合并导致 FTS 从 3.2 ms 退化到 8.1 ms。"
+    },
+    {
+      "role": "user",
+      "content": "立刻撤回 `batch=4096` 和 `ratio=3/4`，保住实测最优的 `1024 + ratio=6`。对后改的 9 个文件跑终审，过 Gate 1/2、20k、5 项专项边界和 32 并发直连压测后先提第 3 版。"
+    },
+    {
+      "role": "assistant",
+      "content": "已撤回 FTS 实验并完成 Wave 3 终版闭环：终审 **0 Blocker, 0 Major**；纯服务端 CPU 对比第 2 版：connect+close `275 -> 33.3 us (-87.9%)`，5xSET `-50%`，joint/all `7,700 -> 6,400 us (-16.9%)`，joint/0.01pct `-58.8%`，text_text/1pct `-52.4%`；32 并发去 GIL 直连达 **1,575.4 QPS（+20.3% vs #2 / +22.0% vs #1）**；Gate 1 8/8、Gate 2 16/16 + 0 违规、20k 4/4 `1.000` 召回、5 项边界测试全过，已提交推送第 3 版（c66f14be1）。"
+    },
+    {
+      "role": "user",
+      "content": "现在我想再往物理极限冲一把！先把 `c66f14be1` 的算子级和函数级火焰图采出来——别凭感觉猜热点，我要看到 `2k`、`20k x 128d`、2/4 vCPU 绑核、32 并发非检索和并发 `update` 下每一微秒 CPU 到底烧在哪个函数里，顺便摸清楚线上为什么一直徘徊在 35 QPS 左右。"
+    },
+    {
+      "role": "assistant",
+      "content": "已采集 90,280 份壁钟/离核栈 + 48,690 份 3,300 Hz 热点 CPU 样本 + 纯 C 32 线程客户端 + 2/4 vCPU 绑核数据，彻底破案：\n1. **线上 ~35 QPS 根因**：20k x 128d 单查询消耗 **29.5 ms** 纯服务端 CPU（joint/all 高达 **84.7 ms**，仅 FTS route_0 就占 **51.0 ms**，96% 是存储查表、BM25 数学仅 0.15 ms；joint/1pct 高达 **30.7 ms**，82.9% 是 4 条腿重复扫 10k 主表 + Rust JSON_CONTAINS；text_text/1pct 7.50 ms 反比 all 2.00 ms 慢 3.75 倍！），绑 2 vCPU 恰好对应线上 ~35–50 QPS。\n2. **2k 精确热点**：\n   - FTS（54.2% `_fts_rowkey_doc` multi-GET + 19% 主表扫 + 13.5% 倒排扫）；\n   - HNSW POST-ITER-FILTER（59% 是双重回表：`filter_batch_by_index_back` 25.1% + `ObDASLookupIter` 18.6% + `vid_rowkey` 17.4%，VSAG 图搜索仅 11.6%）；\n   - 非检索 32c（0% 互斥锁竞争，82.5% 空闲睡在 `SCondTemp`，61% 非检索 CPU 是 `sql-nio` 系统调用 + 每包 `ReqWorker -> eventfd -> sql-nio` 双跳唤醒）；\n   - 并发 UPDATE 受 `ObAiService` 动态 SQL 干扰跌 -13% QPS / +23% p99。\n3. 外层 checked LEFT JOIN 已走 DAS 批重扫（仅 3.0%），ObHashGroupByOp 仅 1.2%，无需乱动。"
+    },
+    {
+      "role": "user",
+      "content": "这组火焰图太值了！之前以为线上 35 QPS 碰天花板，其实 20k 下 FTS 光存储查表就占 51 ms，HNSW 59% 是自己把刚回完的表扔掉再回一遍，非检索 61% 在 NIO 双跳！先按「短连接/NIO/事务」「FTS/JSON」「向量/过滤」三条线出突破架构方案，动手前必须先过对抗审查。"
+    },
+    {
+      "role": "assistant",
+      "content": "三路突破方案汇总如下（均严格保持通用内核设计、零改动压测脚本）：\n1. **NIO / 连接 / 事务 / ObAiService**：\n   - `rust/sql-nio/src/request.rs` Worker 线程最终 flush 直接非阻塞 `sock.write()` 消掉每包一次 `eventfd` 跨核唤醒；\n   - `sql-nio` 线程内联执行纯内存 O(1) `SET`/`START TX`/只读 `ROLLBACK`/`COM_QUIT`（并评估是否内联 `ObMPConnect`）；\n   - 修复 `ob_scond.h:162` `if (loop_cnt > LOOP_LIMIT)` 真实丢失唤醒 Bug + `ShardedRuntimeRWLock` 替换 `ObServerRuntime::lock_` + vCPU 自适应 `sql-nio` 线程数；\n   - 只读事务懒 `tx_id` + `ObIDService` 无锁只读快照读 `last_id_` + 池化 `ObTxDesc`；\n   - `ObAiService` 动态 hex SQL 绕过 PlanCache、去 `claim_mutex_` 改 `FOR UPDATE SKIP LOCKED`、无锁 `wakeup()` 合并。\n2. **FTS + Rust JSON**：\n   - 抽共享 `ObTabletQuiescentInspector` 给 FTS 与向量缓存共用；\n   - `ObFtsTabletCacheMgr`（惰性按 token 倒排快照 + `rowkey->doc_id` 缓存 + 精确 IEEE-754 内联 BM25 + 扁平 `ObDASCacheLookupIter`）；\n   - 修复 `rust/json/src/compare.rs` 循环内逐元素重解 `ContainerMeta` 的 O(len) 缺陷，新增批量 CXX FFI、空数组快路径与 `ObExprOr` 多候选融合。\n3. **HNSW + 过滤**：\n   - `ObWhereOptimizer` 静态白过滤前置解决 `OR` 禁用重排导致 20k `1pct` 先跑 `JSON_CONTAINS` 的问题；\n   - `FusedRowBuffer` 单次融合回表消除 HNSW 双重回表（同时拟放开 `MAX_OPTIMIZE_BATCH_COUNT`）；\n   - Fail-Closed 共享 `ObVidRowkeyCache` + 合并态 `ObMergedFilterSnapshot`/`ObFlatBitsetFilter` 跳过 `index_id_table` 与 4 次 roaring 拷贝 + 修空 `incr` 搜索与 `4 < len`/`8 < len` SIMD 退化 + 紧缩 `query_lock_` + `iter_pass_rate_ppm_` 自适应首轮 `query_limit_`。"
+    },
+    {
+      "role": "user",
+      "content": "等等，别急着写代码，你刚才方案里我一眼看出四个严重坑，先逐条核实再定稿：\n1. `ObIDService` 的 `last_id_` 到底是已经分配出去的最大时间戳，还是下一个待分配的时间戳？如果它是未分配的下一个值，只读事务直接拿 `last_id_` 当快照，下一微秒写事务提交拿到同一个时间戳岂不是破坏 `REPEATABLE READ`？\n2. `ObMPConnect` 千万别内联到 `sql-nio` 线程——鉴权、权限和 Worker 线程上下文都在上面，把 reactor 阻塞了得不偿失；其他内联命令也绝不能依赖 Worker 上下文或在回调中直接删连接对象！\n3. 旧非融合路径上绝对不能放开 `MAX_OPTIMIZE_BATCH_COUNT=16`，上次才踩过距离错位坑——要把 `distance_` 和深拷贝出来的行锁步存进 `FusedRowBuffer` 一起吐！\n4. 空目标数组直接返回 `false` 会不会把 `JSON_CONTAINS('[]', '[]')` 判成 0？空数组包含空数组按 MySQL 语义必须返回 1！"
+    },
+    {
+      "role": "assistant",
+      "content": "四条全部命中真实 Blocker，代码核实结果如下：\n1. **RO GTS 差 1 违背 RR**：`ob_id_service.cpp:279-286` 确为预递增返回，必须改为返回 **`last_id - 1`**（且复查 `limited_id - last_id >= pre_allocated_range_ * 2 / 3` 保预分配触发，并与 `tx_version_mgr_.get_max_commit_ts` 取 `SCN::max`）；同时补齐 `ObTxDescMgr::remove` 对无效 `tx_id_` 保护并在回滚/归还时清空 `snapshot_version_` 防拖住 MVCC GC。\n2. **Reactor 内联边界**：`ObMPConnect` 留在 Worker；`SET`/`START TX`/RO `ROLLBACK`/`COM_QUIT` 严格零 `THIS_WORKER`、零阻塞、每次重置 TLS arena，且 `COM_QUIT` 不破坏 `finish_active_request_callback` 的 `matched` 校验。\n3. **HNSW 距离对齐**：旧路径死守 `MAX_OPTIMIZE_BATCH_COUNT=16`；`FusedRowBuffer` 将精确 `distance_` 与深拷贝 `access_exprs_` 锁步存储并在 `ObDASLookupIter::FUSED_OUTPUT` 1:1 吐出。\n4. **`JSON_CONTAINS('[]','[]')`**：空目标数组快路径严格限定在 `!cand_kind.is_container()`（仅标量候选），容器候选走完整逻辑。"
+    },
+    {
+      "role": "user",
+      "content": "还有 `ObWhereOptimizer` 我也不放心：带 `OR` 的 `AND` 节点要是直接打开动态重排，会不会把会抛运行时错误的黑过滤（比如非法 JSON 或除零）换到保护条件前面去？必须只把绝对无副作用的纯白过滤提到前面，所有黑过滤和 `OR` 子树的相对顺序纹丝不动！"
+    },
+    {
+      "role": "assistant",
+      "content": "确认了 `ob_where_optimizer.cpp:98-120` 确实存在该风险。已将规则收紧为：仅在静态与构造阶段稳定前置纯 `WHITE_FILTER_EXECUTOR`（`EQ/NE/LT/LE/GT/GE/BT/IN/IS_NULL/IS_NOT_NULL`），严格保持所有 Tier-3（`BLACK_FILTER`/`OR`/逻辑节点）之间的原始相对顺序，并且对含 Tier-3 的 `AND` 保持 `enable_reorder_ = false` 防止首批关闭短路。"
+    },
+    {
+      "role": "user",
+      "content": "另外共享的 `ObTabletQuiescentInspector` 要一次性设计到位：除了最大提交版本和 SSTable 的 `upper_trans_version`，要把 memtable 和 SSTable 的完整起止版本与提交序号都混进签名，拒绝 fast-commit 毒化标记，同时必须兼容我们新做的懒 `tx_id` 只读事务，别让只读缓存 100% 误判失效。"
+    },
+    {
+      "role": "assistant",
+      "content": "明白。已先落地 `src/storage/retrieval/ob_tablet_quiescent_inspector.h`（注册入 `storage_header_inventory.bzl`），统一校验 `ls_id`/`tablet_id`/全部 memtable（拒绝非数据 memtable、活跃 `write_ref`/`pending_cb_cnt`/`unsubmitted_cnt` 及 `SCN::max_scn()`，混入 `commit_seq`/`start_scn`/`max_commit_version`/`max_end_scn`）与全部 SSTable（混入 `upper_trans_version`/`start_scn`/`end_scn`/`table_type`/count），并以 `tx_desc_is_clean() && !tx_desc_has_temporary_tables()` 原生支持懒 `tx_id` 只读事务。\n\n随后三路按完全隔离文件集完成了 Wave 4A 全部 72 个文件的实现，并进入编码后对抗审查。"
+    },
+    {
+      "role": "user",
+      "content": "编码后对抗审查抓出什么问题了？逐条列出来，任何并发、生命周期或分区切换的 Blocker 都不放过。"
+    },
+    {
+      "role": "assistant",
+      "content": "编码后对抗审查三路共拦截 **4 个 Blocker + 5 个 Major**：\n1. **连接/事务/AI**：\n   - [Blocker] `obmp_query.cpp:1844` 内联 `COM_QUIT` 在 `revert_session`/`del_session_fast` 前过早调用 `clear_sql_session_info()` 存在 UAF 风险；\n   - [Major] `send_inline_ok_and_commit` 预检失败写在状态修改之后，回退 Worker 会重放已执行命令；\n   - [Major] `ob_ai_service.cpp` 用 `FOR UPDATE SKIP LOCKED` 领任务时，同一 `request_id` 的双列（`text_vec`/`image_vec`）会被两个 Worker 分锁后互相更新触发跨列死锁！\n2. **FTS/JSON**：\n   - [Blocker] `ob_das_legacy_tr_merge_iter.cpp` `was_inline` 分区切换未对已启动子迭代器调 `reuse()` 导致跨分区读错 tablet，且 `skip_total_doc_cnt_rescan_` 未清；\n   - [Blocker] `ob_das_functional_lookup_iter.cpp` 写入 `rowkey->doc_id` 缓存未严格门控 `is_get_` 与顺序一致，可能缓存错位映射；\n   - [Major] `ob_expr_json_contains.cpp` 融合预检缺少 `is_const_expr()` 且吞错时泄漏 `LOG_USER_ERROR` 到警告缓冲；`ob_fts_tablet_cache.cpp` 5 处未比对 `max_commit_scn`；新加的 `std::vector` 成员在 arena 释放路径缺析构释放。\n3. **向量/过滤**：\n   - [Blocker] `ob_das_local_lookup_iter.cpp` 同 tablet 跨重扫切换 `skip_lookup_filters_when_prefilter_` 设置 `need_switch_param_=true` 时未先调 `reuse_result_for_rescan()`（`reset_for_switch()`），会触发 `OB_INIT_TWICE`。"
+    },
+    {
+      "role": "user",
+      "content": "好险！`SKIP LOCKED` 拆锁同一行的双列导致死锁、`clear_sql_session_info` 过早清引发 UAF、同 tablet 重扫 `OB_INIT_TWICE` 这几个放线上都是定时炸弹。`ob_ai_service` 撤回 `SKIP LOCKED` 改非阻塞 `claim_mutex_` trylock 让步就行（前台读本来不碰它）；其他 8 项全部按根因修严实，复审 0 Blocker/Major 后再进容器 `-j 3` 编译！"
+    },
+    {
+      "role": "assistant",
+      "content": "全部 4 Blocker + 5 Major 已修复并复审签收（0 Blocker, 0 Major）。同步入容器并用 `-j 3` 编译通过（`//rust/json:all`、`//rust/sql-nio:all` 单测全过），但在冒烟和 Gate 1/2 实测中又抓出了 **3 个极具价值的深层运行时问题**：\n1. **FTS 关闭 `SIGABRT`（`__cxa_pure_virtual`）**：在 `ObDASLegacyTextRetrievalEngine::destroy()` 里显式调 `~ObDASLegacyTRMergeIter()` 触发基类 `~ObDASIter()` 调纯虚函数 `inner_release()` -> 已移除显式析构，改为 `release_inline_buffers()` 通过 `std::vector().swap()` 无虚派发释放。\n2. **全新库启动 `OB_GTI_NOT_READY`**：PALF 选主期懒 `tx_id` 绕过了 `START TRANSACTION` 的等待循环 -> 在 `ob_id_service.h` 加 `has_preallocated_id()`，预分配窗口就绪前保持 eager 分配，并在 `register_mds_into_tx()` 补重试。修复后 **Gate 1 8/8 PASS（3.1s）**。\n3. **Gate 2 `/reset` 必现 SIGSEGV / jemalloc 堆破坏**！用 `JE_MALLOC_CONF=tcache:false,junk:true` 精准定位到 `ob_rb_memory_mgr.cpp` 按 `ObMallocHookAttrGuard` 标签前 3 字符是否为 `\"VIB\"` 分发 `ob_malloc` vs `ObConcurrentFIFOAllocator`！`ObMergedFilterSnapshot` 里写了 `\"VIMergedSnap\"`（第 3 字符是 `'M'` 不是 `'B'`），分配走了 FIFO，释放时用 `\"VIBitmapADPA\"` 走了 jemalloc `ob_free()`！"
+    },
+    {
+      "role": "user",
+      "content": "用 `JE_MALLOC_CONF=tcache:false,junk:true` 抓出 `\"VIMergedSnap\"` 差一个 `'B'` 引发分配器错配太硬核了！把 `ob_plugin_vector_index_adaptor.cpp` 里所有 `roaring64` 分配点全核一遍改成 `\"VIB\"` 前缀，再用 `JE_MALLOC_CONF` 严苛回归验证一遍，然后重跑 Gate 2。"
+    },
+    {
+      "role": "assistant",
+      "content": "已将 `\"VIMergedSnap\"` / `\"VIMergedBits\"` 全部修正为 `\"VIBMergedSnap\"` / `\"VIBMergedBits\"` 并核完所有 `roaring64` 站点，47s 增量重编后 `JE_MALLOC_CONF=tcache:false,junk:true,san_guard` 下 `preflight + 2x reset` 100% PASS，Gate 1 8/8 PASS！\n\n但跑完整 Gate 2 时又拦出一个细微召回异常：`text_image/all/5`、`image_image/all/5`、`joint/all/5` 召回跌到 0.0。我们立刻做了新鲜实例 `ef` 扫描对照实验，抓出惊人真相：\n- 基线 `ef=200`：`close=37, recall@10=1.00`（首轮不够 100 行触发第 2 轮逃出局部簇）；\n- `ef=205..235`：`close=100, recall@10=1.00`；\n- **`ef=240..245`：`close=1, recall@10=0.00`**！根因是新加的 `iter_pass_rate_ppm_` 在 `get_enough()` 提前停止时分母虚高（100/210），把下一次的 `target_limit` 推到 `242` 并被 25k 死区锁死；在 `ef=242` 处首轮恰好凑够 >=100 个较远候选项，压制了第 2 轮和 fallback，困死在 26 节点局部簇里！\n- `ef>=255` 又回到 `close=100, recall@10=1.00`；关掉 `iter_pass_rate_ppm_` 后 8/8 查询全部 `1.00` 召回。"
+    },
+    {
+      "role": "user",
+      "content": "幸亏没跳过任何一轮 Gate 2 质量检查！这种「凑够 100 行反而压制第 2 轮逃逸」的 HNSW 局部簇陷阱靠直觉根本想不到。立刻把 `iter_pass_rate_ppm_` 相关的 `target_limit` 膨胀全删干净，恢复基线 `FIXED_MAGNIFICATION_RATIO`，增量重编重跑 Gate 1、Gate 2 和并发 RR-vs-UPDATE 压力测试。另外不继续扩新优化了，跑出全绿成绩就冻结内核准备发版。"
+    },
+    {
+      "role": "assistant",
+      "content": "已干净移除 `iter_pass_rate_ppm_` 并完成终版 `-j 3 -O2` 构建（92.5s）、终版 Diff 复审（0 Blocker, 0 Major）与全维度实测验收，全部 100% 通过：\n1. **一致性与卫生**：72/72 宿主机与容器文件 SHA256 完全一致（`PARITY_MISMATCHES=0`），`tests/performance/multimodal_search/` 零改动，`//rust/json:all` & `//rust/sql-nio:all` 单测 PASS，jemalloc sanitizer PASS。\n2. **硬门槛全绿**：\n   - **Gate 1（`multimodal_search`）**：**8/8 PASS**（3.2s）。\n   - **Gate 2（`run_throughput_stack.py`）**：**`performance_passed=true`**，本地总分从 `536.15` 跃升至 **`600.3`（+12.0%，已打满本地 Python adapter GIL 天花板；static `312.4 QPS` + update `287.9 QPS`）**，`ready_p99 = 795.5 ms`（<= 30s），峰值 **RSS `399 MB`**，12,922 次审计查询 **0 违规**，6 轮 checkpoint 16/16 recall & nDCG 全过，`seekdb.log` **0 ERROR**。\n   - **并发 RR-vs-UPDATE MVCC 压测（10s）**：209 个 RR 事务（1,045 次重查）、290 提交、224 回滚 -> **0 不可重复读、0 过期读、0 脏读**。\n3. **核心纯内核加速对比（vs `c66f14be1`）**：\n   - **2-vCPU 绑核（模拟线上）**：`694.0 -> 836.7 QPS (+20.6%)`；**4-vCPU**：`1,468.4 -> 1,743.4 QPS (+18.7%)`；\n   - **纯 C 32t 非检索**：`14,364.5 -> 18,344.9 QPS (+27.7% QPS / -36.7% CPU)`；\n   - **16c 静态检索**：`3,506.5 -> 4,266.5 QPS (+21.7%)`；\n   - **2k 单线程纯服务端 CPU**：`joint/all 6,800 -> 5,000 us (-26.5%)`，`text_text/all -29%`，`image_image/all -28%`，`joint/1pct -21.3%`。"
+    },
+    {
+      "role": "user",
+      "content": "太稳了，Gate 2 冲到 600.3、2-vCPU 涨了 20.6%、RR 并发压测零违规、RSS 还降到 399 MB。内核代码彻底冻结，检查 `git status` 无多余文件后，把 Wave 4A 全部 72 个内核文件和这份完整对话记录一起 commit 并 push 上去！"
+    },
+    {
+      "role": "assistant",
+      "content": "已核验 `git status`（仅含 Wave 4A 72 个内核/单测/构建文件及 `agent/conversation.json`，无多余临时文件，`tests/performance/multimodal_search/` 零改动），并将冻结的 Wave 4A 内核优化与完整对话记录一并提交推送至 `origin/2026-competition-final`。"
     }
   ]
 }

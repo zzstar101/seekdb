@@ -144,6 +144,10 @@ int ObPluginVectorIndexMgr::erase_complete_adapter(ObTabletID tablet_id)
   } else if (OB_ISNULL(adapter_inst)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
+    if (OB_NOT_NULL(vector_index_service_)) {
+      vector_index_service_->evict_vid_rowkey_cache_by_tablet(adapter_inst->get_vid_rowkey_tablet_id());
+      vector_index_service_->evict_vid_rowkey_cache_by_tablet(adapter_inst->get_rowkey_vid_tablet_id());
+    }
     if (OB_FAIL(ObPluginVectorIndexUtils::release_vector_index_adapter(adapter_inst))) {
     }
   }
@@ -170,6 +174,10 @@ int ObPluginVectorIndexMgr::erase_partial_adapter_(ObTabletID tablet_id)
   } else if (OB_ISNULL(adapter_inst)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
+    if (OB_NOT_NULL(vector_index_service_)) {
+      vector_index_service_->evict_vid_rowkey_cache_by_tablet(adapter_inst->get_vid_rowkey_tablet_id());
+      vector_index_service_->evict_vid_rowkey_cache_by_tablet(adapter_inst->get_rowkey_vid_tablet_id());
+    }
     if (OB_FAIL(ObPluginVectorIndexUtils::release_vector_index_adapter(adapter_inst))) {
     }
   }
@@ -801,6 +809,7 @@ void ObPluginVectorIndexService::destroy()
     single_index_mgr_->destroy();
     allocator_.free(single_index_mgr_);
     single_index_mgr_ = nullptr;
+    vid_rowkey_cache_mgr_.destroy();
     allocator_.reset();
     if (memory_context_ != nullptr) {
       DESTROY_CONTEXT(memory_context_);
@@ -841,6 +850,7 @@ int ObPluginVectorIndexService::init(schema::ObMultiVersionSchemaService *schema
     } else if (FALSE_IT(single_index_mgr_ = new(mgr_buf) ObPluginVectorIndexMgr(memory_context_))) {
     } else if (OB_FAIL(single_index_mgr_->init(memory_context_, all_vsag_use_mem_))) {
     } else {
+      single_index_mgr_->set_vector_index_service(this);
       schema_service_ = schema_service;
       ls_service_ = ls_service;
       lob_read_service_ = lob_read_service;
@@ -1574,6 +1584,53 @@ int ObPluginVectorIndexService::query_need_refresh_memdata(
     const common::ObLobReadOptions &lob_read_options)
 {
   return ObPluginVectorIndexUtils::query_need_refresh_memdata(adapter, lob_read_options);
+}
+
+int ObPluginVectorIndexService::batch_lookup_rowkeys_by_vids(
+    const common::ObTabletID &vid_rowkey_tablet_id,
+    const common::ObTabletID &rowkey_vid_tablet_id,
+    const uint64_t vid_rowkey_table_id,
+    const int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const int64_t main_rowkey_cnt,
+    const int64_t *vids,
+    const int64_t count,
+    common::ObIAllocator &allocator,
+    common::ObRowkey **out_rowkeys,
+    bool &cache_hit)
+{
+  cache_hit = false;
+  if (IS_NOT_INIT) {
+    return OB_SUCCESS;
+  }
+  return vid_rowkey_cache_mgr_.batch_lookup_rowkeys_by_vids(
+      vid_rowkey_tablet_id, rowkey_vid_tablet_id, vid_rowkey_table_id,
+      schema_version, query_scn, tx_desc, main_rowkey_cnt, vids, count,
+      allocator, out_rowkeys, cache_hit);
+}
+
+int ObPluginVectorIndexService::batch_lookup_vids_by_rowkeys(
+    const common::ObTabletID &vid_rowkey_tablet_id,
+    const common::ObTabletID &rowkey_vid_tablet_id,
+    const uint64_t vid_rowkey_table_id,
+    const int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const int64_t main_rowkey_cnt,
+    const common::ObRowkey *const *rowkeys,
+    const int64_t count,
+    int64_t *out_vids,
+    bool &cache_hit)
+{
+  cache_hit = false;
+  if (IS_NOT_INIT) {
+    return OB_SUCCESS;
+  }
+  return vid_rowkey_cache_mgr_.batch_lookup_vids_by_rowkeys(
+      vid_rowkey_tablet_id, rowkey_vid_tablet_id, vid_rowkey_table_id,
+      schema_version, query_scn, tx_desc, main_rowkey_cnt, rowkeys, count,
+      out_vids, cache_hit);
 }
 
 }

@@ -393,9 +393,20 @@ int ObTransService::register_mds_into_tx(ObTxDesc &tx_desc,
   } else if (!tx_desc.is_tx_active()) {
     ret = OB_TRANS_IS_EXITING;
     TRANS_LOG(WARN, "txn must in active for register", K(ret));
-  } else if (OB_FAIL(create_implicit_savepoint(tx_desc, tx_param, savepoint))) {
-  } else if (!seq_no.is_valid()) {
-    seq_no = tx_desc.inc_and_get_tx_seq(0);
+  } else {
+    do {
+      ret = create_implicit_savepoint(tx_desc, tx_param, savepoint);
+      if ((OB_EAGAIN == ret || is_id_not_ready_err(ret))
+          && ObTimeUtil::current_time() >= tx_desc.expire_ts_) {
+        ret = OB_TIMEOUT;
+        TRANS_LOG(WARN, "create implicit savepoint for mds timeout", KR(ret), K(tx_desc), K(type));
+      } else if (OB_EAGAIN == ret || is_id_not_ready_err(ret)) {
+        ob_usleep(1000);
+      }
+    } while (OB_EAGAIN == ret || is_id_not_ready_err(ret));
+    if (OB_SUCC(ret) && !seq_no.is_valid()) {
+      seq_no = tx_desc.inc_and_get_tx_seq(0);
+    }
   }
 
   if (OB_SUCC(ret)) {

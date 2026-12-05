@@ -731,6 +731,15 @@ int ObTransService::get_write_store_ctx(ObTxDesc &tx,
   } else if (snapshot.is_none_read()
              && OB_FAIL(acquire_local_snapshot_with_retry_(snapshot_expire_ts, snap.version_))) {
     TRANS_LOG(WARN, "acquire ls snapshot for mvcc write fail", K(ret));
+  } else if (!tx.tx_id_.is_valid()) {
+    ObSpinLockGuard guard(tx.lock_);
+    if (!tx.tx_id_.is_valid() && OB_FAIL(tx_desc_mgr_.add(tx))) {
+      TRANS_LOG(WARN, "lazy add tx to mgr before write fail", K(ret), K(tx));
+    } else if (!snap.tx_id_.is_valid()) {
+      snap.tx_id_ = tx.tx_id_;
+    }
+  }
+  if (OB_FAIL(ret)) {
   } else if (OB_FAIL(acquire_tx_ctx(tx, tx_ctx, store_ctx.ls_, special, snapshot.read_elr(), ctx_exist))) {
   } else if (OB_FAIL(tx_ctx->start_access(tx, data_scn, branch))) {
   }
@@ -1041,7 +1050,7 @@ OB_NOINLINE int ObTransService::acquire_local_snapshot_(SCN &snapshot)
   if (FALSE_IT(snapshot0 = tx_version_mgr_.get_max_commit_ts(can_elr))) {
   } else if (!snapshot0.is_valid_and_not_min()) {
     ret = OB_EAGAIN;
-  } else if (OB_FAIL(ts_mgr_->get_gts(snapshot1))) {
+  } else if (OB_FAIL(ts_mgr_->get_read_only_gts(snapshot1))) {
     if (OB_EAGAIN == ret) {
       ret = OB_GTS_NOT_READY;
     }

@@ -17,6 +17,7 @@
 #define USING_LOG_PREFIX SERVER
 
 #include "observer/ob_srv_deliver.h"
+#include "observer/mysql/obmp_query.h"
 #include "rpc/ob_sql_request_operator.h"
 
 #include "util/easy_mod_stat.h"
@@ -108,6 +109,8 @@ int ObSrvDeliver::deliver_mysql_request(ObRequest &req)
       if (runtime->has_stopped()) {
         ret = OB_SERVER_RUNTIME_NOT_READY;
         LOG_WARN("server runtime is stopped", K(ret), K(runtime->id()));
+      } else if (ObMPQuery::try_handle_mysql_request_inline(req)) {
+        // Pure-memory O(1) MySQL protocol command handled inline on sql-nio.
       } else if (OB_FAIL(runtime->recv_request(req))) {
         EVENT_INC(MYSQL_DELIVER_FAIL);
         LOG_ERROR("deliver request fail", K(req), K(ret), K(*runtime));

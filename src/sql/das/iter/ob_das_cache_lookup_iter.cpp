@@ -33,17 +33,55 @@ int ObDASCacheLookupIter::IndexProjRowStore::init(common::ObIAllocator &allocato
   int ret = OB_SUCCESS;
   if (OB_ISNULL(eval_ctx)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_ISNULL(store_rows_ =
-      static_cast<ObChunkDatumStore::LastStoredRow*>(allocator.alloc(max_size * sizeof(ObChunkDatumStore::LastStoredRow))))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
   } else if (FALSE_IT(index_scan_proj_exprs_.set_allocator(&allocator))) {
   } else if (OB_FAIL(index_scan_proj_exprs_.assign(exprs))) {
   } else {
     eval_ctx_ = eval_ctx;
     max_size_ = max_size;
-    for (int64_t i = 0; i < max_size_; i++) {
-      new (store_rows_ + i) ObChunkDatumStore::LastStoredRow(allocator);
-      store_rows_[i].reuse_ = true;
+    bool can_use_flat = (exprs.count() > 0);
+    for (int64_t c = 0; can_use_flat && c < exprs.count(); ++c) {
+      ObExpr *e = exprs.at(c);
+      if (OB_ISNULL(e)) {
+        can_use_flat = false;
+      } else if (e->is_const_expr()) {
+        // const exprs are skipped during save/to_expr
+      } else {
+        const ObObjType t = e->datum_meta_.type_;
+        const bool is_fixed_scalar =
+            ob_is_int_tc(t)
+            || ob_is_uint_tc(t)
+            || ObDoubleType == t
+            || ObFloatType == t
+            || ObDateTimeType == t
+            || ObTimestampType == t
+            || ObDateType == t
+            || ObTimeType == t
+            || ObYearType == t;
+        if (T_REF_COLUMN != e->type_
+            || e->is_variable_res_buf()
+            || e->res_buf_len_ > static_cast<uint32_t>(sizeof(uint64_t))
+            || !is_fixed_scalar) {
+          can_use_flat = false;
+        }
+      }
+    }
+    if (can_use_flat) {
+      const int64_t total_cells = max_size_ * exprs.count();
+      if (OB_ISNULL(flat_cells_ =
+          static_cast<FlatScalarCell *>(allocator.alloc(total_cells * sizeof(FlatScalarCell))))) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+      } else {
+        use_flat_store_ = true;
+      }
+    } else if (OB_ISNULL(store_rows_ =
+        static_cast<ObChunkDatumStore::LastStoredRow*>(allocator.alloc(max_size * sizeof(ObChunkDatumStore::LastStoredRow))))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else {
+      use_flat_store_ = false;
+      for (int64_t i = 0; i < max_size_; i++) {
+        new (store_rows_ + i) ObChunkDatumStore::LastStoredRow(allocator);
+        store_rows_[i].reuse_ = true;
+      }
     }
   }
 
@@ -53,10 +91,59 @@ int ObDASCacheLookupIter::IndexProjRowStore::init(common::ObIAllocator &allocato
 int ObDASCacheLookupIter::IndexProjRowStore::save(bool is_vectorized, int64_t size)
 {
   int ret = OB_SUCCESS;
-  if (OB_UNLIKELY(index_scan_proj_exprs_.count() == 0)) {
+  const int64_t col_cnt = index_scan_proj_exprs_.count();
+  if (OB_UNLIKELY(col_cnt == 0)) {
     // do nothing
-  } else if (OB_UNLIKELY(size + saved_size_ > max_size_) ||
-             OB_ISNULL(store_rows_)) {
+  } else if (OB_UNLIKELY(size + saved_size_ > max_size_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (use_flat_store_) {
+    if (OB_ISNULL(flat_cells_)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      for (int64_t c = 0; OB_SUCC(ret) && c < col_cnt; ++c) {
+        const ObExpr *expr = index_scan_proj_exprs_.at(c);
+        if (expr->is_const_expr()) {
+          continue;
+        }
+        FlatScalarCell *dst_col = flat_cells_ + c * max_size_ + saved_size_;
+        if (is_vectorized && expr->is_batch_result()) {
+          const ObDatum *src_datums = expr->locate_batch_datums(*eval_ctx_);
+          for (int64_t i = 0; i < size; ++i) {
+            const ObDatum &src = src_datums[i];
+            dst_col[i].pack_ = src.pack_;
+            if (!src.is_null() && src.len_ > 0) {
+              if (OB_UNLIKELY(src.len_ > sizeof(uint64_t))) {
+                ret = OB_ERR_UNEXPECTED;
+                break;
+              }
+              dst_col[i].val_ = 0;
+              MEMCPY(&dst_col[i].val_, src.ptr_, src.len_);
+            }
+          }
+        } else {
+          ObEvalCtx::BatchInfoScopeGuard batch_info_guard(*eval_ctx_);
+          if (is_vectorized) {
+            batch_info_guard.set_batch_size(size);
+          }
+          for (int64_t i = 0; i < size; ++i) {
+            if (is_vectorized) {
+              batch_info_guard.set_batch_idx(i);
+            }
+            const ObDatum &src = expr->locate_expr_datum(*eval_ctx_);
+            dst_col[i].pack_ = src.pack_;
+            if (!src.is_null() && src.len_ > 0) {
+              if (OB_UNLIKELY(src.len_ > sizeof(uint64_t))) {
+                ret = OB_ERR_UNEXPECTED;
+                break;
+              }
+              dst_col[i].val_ = 0;
+              MEMCPY(&dst_col[i].val_, src.ptr_, src.len_);
+            }
+          }
+        }
+      }
+    }
+  } else if (OB_ISNULL(store_rows_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
     if (is_vectorized) {
@@ -81,11 +168,37 @@ int ObDASCacheLookupIter::IndexProjRowStore::save(bool is_vectorized, int64_t si
 int ObDASCacheLookupIter::IndexProjRowStore::to_expr(int64_t size)
 {
   int ret = OB_SUCCESS;
-  if ((OB_UNLIKELY(index_scan_proj_exprs_.count() == 0))) {
+  const int64_t col_cnt = index_scan_proj_exprs_.count();
+  if ((OB_UNLIKELY(col_cnt == 0))) {
     // do nothing
   } else if (OB_UNLIKELY(cur_idx_ == OB_INVALID_INDEX) ||
-             OB_UNLIKELY(size + cur_idx_ > saved_size_) ||
-             OB_ISNULL(store_rows_)) {
+             OB_UNLIKELY(size + cur_idx_ > saved_size_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (use_flat_store_) {
+    if (OB_ISNULL(flat_cells_)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      ObEvalCtx::BatchInfoScopeGuard batch_info_guard(*eval_ctx_);
+      batch_info_guard.set_batch_size(size);
+      for (int64_t c = 0; c < col_cnt; ++c) {
+        ObExpr *expr = index_scan_proj_exprs_.at(c);
+        if (expr->is_const_expr()) {
+          continue;
+        }
+        const FlatScalarCell *src_col = flat_cells_ + c * max_size_ + cur_idx_;
+        for (int64_t i = 0; i < size; ++i) {
+          batch_info_guard.set_batch_idx(i);
+          ObDatum &dst = expr->locate_datum_for_write(*eval_ctx_);
+          dst.pack_ = src_col[i].pack_;
+          if (!dst.is_null() && dst.len_ > 0) {
+            MEMCPY(const_cast<char *>(dst.ptr_), &src_col[i].val_, dst.len_);
+          }
+        }
+        expr->set_evaluated_projected(*eval_ctx_);
+      }
+      cur_idx_ += size;
+    }
+  } else if (OB_ISNULL(store_rows_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
     ObEvalCtx::BatchInfoScopeGuard batch_info_guard(*eval_ctx_);
@@ -116,6 +229,8 @@ void ObDASCacheLookupIter::IndexProjRowStore::IndexProjRowStore::reset()
     }
     store_rows_ = nullptr;
   }
+  flat_cells_ = nullptr;
+  use_flat_store_ = false;
   index_scan_proj_exprs_.reset();
   eval_ctx_ = nullptr;
   max_size_ = 1;

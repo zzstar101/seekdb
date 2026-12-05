@@ -405,7 +405,8 @@ public:
   {
     return !is_in_tx()
         || tx_id_.is_valid()
-        || flags_.WRITE_FENCED_;
+        || flags_.WRITE_FENCED_
+        || is_clean();
   }
   ObTxAccessMode get_tx_access_mode() const { return access_mode_; }
   bool is_rdonly() const { return access_mode_ == ObTxAccessMode::RD_ONLY; }
@@ -515,6 +516,10 @@ LST_DO(DEF_FREE_ROUTE_DECODE, (;), static, dynamic, parts, extra);
   DISABLE_COPY_ASSIGN(ObTxDesc);
   bool is_write_state_clean() const;
   bool is_write_state_without_valid_write() const;
+  bool try_fast_start_explicit_ro(const ObTxParam &tx_param, uint32_t session_id);
+  bool try_fast_rollback_clean_ro();
+  bool try_reset_idle_for_pool();
+  void rebind_idle_session(uint32_t session_id);
 };
 
 // Is used to store and travserse all TxScheduler's Stat information;

@@ -27,6 +27,7 @@ namespace oceanbase
 namespace transaction
 {
 class ObTxDesc;
+struct ObTxParam;
 class ObITxCallback;
 class ObXATransID;
 }
@@ -63,6 +64,12 @@ bool tx_desc_contains_savepoint(transaction::ObTxDesc *desc,
 bool tx_desc_is_ended(transaction::ObTxDesc *desc);
 bool tx_desc_is_timed_out(transaction::ObTxDesc *desc);
 void dump_tx_desc_trace(transaction::ObTxDesc *desc);
+bool tx_desc_try_fast_start_explicit_ro(transaction::ObTxDesc *desc,
+                                        const transaction::ObTxParam &tx_param,
+                                        uint32_t session_id);
+bool tx_desc_try_fast_rollback_clean_ro(transaction::ObTxDesc *desc);
+bool tx_desc_try_reset_idle_for_pool(transaction::ObTxDesc *desc);
+void tx_desc_rebind_idle_session(transaction::ObTxDesc *desc, uint32_t session_id);
 
 enum class ObTxCommitTimeoutState
 {

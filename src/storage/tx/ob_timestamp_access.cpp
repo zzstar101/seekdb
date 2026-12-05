@@ -35,6 +35,18 @@ int ObTimestampAccess::get_number(int64_t &gts)
   return ret;
 }
 
+int ObTimestampAccess::get_read_only_number(int64_t &gts)
+{
+  int ret = OB_SUCCESS;
+  ObTimestampProvider provider = provider_.load(std::memory_order_acquire);
+  if (nullptr != provider) {
+    ret = provider(gts);
+  } else {
+    ret = ::oceanbase::share::server_service<ObTimestampService>()->get_read_only_timestamp(gts);
+  }
+  return ret;
+}
+
 void ObTimestampAccess::get_virtual_info(int64_t &ts_value)
 {
   ObTimestampProvider provider = provider_.load(std::memory_order_acquire);

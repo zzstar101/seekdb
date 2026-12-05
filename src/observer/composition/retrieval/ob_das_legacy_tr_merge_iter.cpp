@@ -16,6 +16,8 @@
 
 #define USING_LOG_PREFIX SQL_DAS
 #include "observer/composition/retrieval/ob_das_legacy_tr_merge_iter.h"
+#include <algorithm>
+#include "query/engine/expr/ob_expr_bm25.h"
 #include "share/rc/ob_server_runtime.h"
 #include "sql/das/iter/ob_das_scan_iter.h"
 #include "sql/das/iter/ob_das_text_retrieval_eval_node.h"
@@ -23,6 +25,8 @@
 #include "sql/das/ob_das_ir_define.h"
 #include "storage/access/ob_table_scan_range.h"
 #include "storage/ob_storage_struct.h"
+#include "storage/retrieval/ob_fts_tablet_cache.h"
+#include "storage/retrieval/ob_tablet_quiescent_inspector.h"
 #include "storage/tx_storage/ob_access_service.h"
 
 namespace oceanbase
@@ -112,7 +116,17 @@ ObDASLegacyTRMergeIter::ObDASLegacyTRMergeIter()
     check_rangekey_inited_(false),
     inv_idx_tablet_switched_(false),
     skip_total_doc_cnt_rescan_(false),
-    is_inited_(false)
+    is_inited_(false),
+    scan_params_inited_(false),
+    doc_length_est_param_inited_(false),
+    use_inline_cache_(false),
+    inline_batch_size_(0),
+    inline_output_pos_(0),
+    inline_doc_ids_(),
+    inline_scores_(),
+    inline_matched_cnt_(),
+    child_scan_started_(),
+    inline_skip_(nullptr)
 {
 }
 
@@ -268,9 +282,27 @@ int ObDASLegacyTRMergeIter::init_block_max_iter_param()
   return ret;
 }
 
+int ObDASLegacyTRMergeIter::ensure_scan_params_inited()
+{
+  int ret = OB_SUCCESS;
+  if (!scan_params_inited_) {
+    if (OB_FAIL(init_das_iter_scan_params())) {
+    } else {
+      scan_params_inited_ = true;
+    }
+  }
+  if (OB_SUCC(ret) && child_scan_started_.size() < static_cast<size_t>(children_cnt_)) {
+    child_scan_started_.resize(static_cast<size_t>(children_cnt_), 0);
+  }
+  return ret;
+}
+
 int ObDASLegacyTRMergeIter::init_doc_length_est_param()
 {
   int ret = OB_SUCCESS;
+  if (doc_length_est_param_inited_) {
+    return OB_SUCCESS;
+  }
   const ObTextAvgDocLenEstSpec &doc_len_est_spec = ir_ctdef_->avg_doc_len_est_spec_;
   doc_length_est_stat_cols_.set_allocator(&myself_allocator_);
   if (!ir_ctdef_->need_avg_doc_len_est() || !doc_len_est_spec.can_est_by_sum_skip_index_) {
@@ -287,6 +319,9 @@ int ObDASLegacyTRMergeIter::init_doc_length_est_param()
       true,
       true,
       true))) {
+  }
+  if (OB_SUCC(ret)) {
+    doc_length_est_param_inited_ = true;
   }
   return ret;
 }
@@ -640,16 +675,678 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey()
   return ret;
 }
 
+int ObDASLegacyTRMergeIter::resolve_bm25_stats_cached(
+    const storage::ObTabletQuiescentState &inv_state,
+    const share::SCN &query_scn,
+    int64_t &out_total_doc_cnt,
+    double &out_avg_doc_token_cnt,
+    bool &resolved)
+{
+  int ret = OB_SUCCESS;
+  resolved = false;
+  out_total_doc_cnt = 0;
+  out_avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+
+  const bool use_plan_est = ir_ctdef_->need_estimate_total_doc_cnt();
+  const bool need_avg_est = ir_ctdef_->need_avg_doc_len_est();
+  const bool can_skip_idx = ir_ctdef_->avg_doc_len_est_spec_.can_est_by_sum_skip_index_;
+  const ObDASScanCtDef *inv_scan_ctdef = ir_ctdef_->get_inv_idx_scan_ctdef();
+  if (OB_ISNULL(inv_scan_ctdef)) {
+    return OB_SUCCESS;
+  }
+
+  storage::ObTabletQuiescentState stats_state;
+  const ObTabletID doc_cnt_tid = use_plan_est ? ObTabletID() : total_doc_cnt_tablet_id_;
+  if (use_plan_est) {
+    stats_state = inv_state;
+  } else if (!storage::ObTabletQuiescentInspector::inspect_tablet_pair_for_read(
+                 inv_idx_tablet_id_, total_doc_cnt_tablet_id_, query_scn, tx_desc_, stats_state)) {
+    return OB_SUCCESS;
+  }
+
+  storage::ObFtsTabletCacheMgr &cache_mgr = storage::ObFtsTabletCacheMgr::get_instance();
+  if (cache_mgr.get_bm25_stats(stats_state.ls_id,
+                               inv_idx_tablet_id_,
+                               doc_cnt_tid,
+                               inv_scan_ctdef->schema_version_,
+                               ir_ctdef_->estimated_total_doc_cnt_,
+                               need_avg_est,
+                               can_skip_idx,
+                               stats_state,
+                               out_total_doc_cnt,
+                               out_avg_doc_token_cnt)) {
+    if (out_avg_doc_token_cnt <= 0.0) {
+      out_avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+    }
+    resolved = true;
+    return OB_SUCCESS;
+  }
+
+  // Cache miss: compute exact BM25 stats via storage once and publish if still quiescent.
+  ObEvalCtx *eval_ctx = ir_rtdef_->eval_ctx_;
+  if (OB_ISNULL(eval_ctx)) {
+    return OB_ERR_UNEXPECTED;
+  }
+  if (OB_FAIL(ensure_scan_params_inited())) {
+    return ret;
+  }
+
+  int64_t total_doc_cnt = 0;
+  if (use_plan_est) {
+    total_doc_cnt = ir_ctdef_->estimated_total_doc_cnt_;
+  } else {
+    if (OB_ISNULL(total_doc_cnt_scan_param_)
+        || children_cnt_ <= 0
+        || !static_cast<sql::ObStoragePushdownFlag>(total_doc_cnt_scan_param_->pd_storage_flag_)
+                .is_aggregate_pushdown()
+        || OB_ISNULL(ir_ctdef_->get_doc_agg_ctdef())
+        || ir_ctdef_->get_doc_agg_ctdef()->pd_expr_spec_.pd_storage_aggregate_output_.empty()) {
+      return OB_SUCCESS;
+    }
+    const int64_t doc_child_idx = children_cnt_ - 1;
+    ObDASIter *doc_iter = children_[doc_child_idx];
+    if (0 == child_scan_started_[static_cast<size_t>(doc_child_idx)]) {
+      if (OB_FAIL(doc_iter->do_table_scan())) {
+        return ret;
+      }
+      child_scan_started_[static_cast<size_t>(doc_child_idx)] = 1;
+    } else if (OB_FAIL(doc_iter->rescan())) {
+      return ret;
+    }
+    doc_iter->clear_evaluated_flag();
+    if (OB_FAIL(doc_iter->get_next_row())) {
+      if (OB_ITER_END == ret) {
+        ret = OB_SUCCESS;
+        total_doc_cnt = 0;
+      } else {
+        (void)doc_iter->reuse();
+        return ret;
+      }
+    } else {
+      ObExpr *total_doc_cnt_expr =
+          ir_ctdef_->get_doc_agg_ctdef()->pd_expr_spec_.pd_storage_aggregate_output_.at(0);
+      total_doc_cnt = total_doc_cnt_expr->locate_expr_datum(*eval_ctx, 0).get_int();
+    }
+    if (OB_FAIL(doc_iter->reuse())) {
+      return ret;
+    }
+  }
+
+  double avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+  if (need_avg_est) {
+    if (can_skip_idx) {
+      if (OB_FAIL(init_doc_length_est_param())) {
+        return ret;
+      } else {
+        ObEvalCtx::BatchInfoScopeGuard guard(*eval_ctx);
+        guard.set_batch_idx(0);
+        storage::ObTextAvgDocLenEstimator avg_est(total_doc_cnt, doc_length_est_param_);
+        if (OB_FAIL(avg_est.estimate_avg_doc_len(
+                *ir_ctdef_->avg_doc_token_cnt_expr_, *eval_ctx, avg_doc_token_cnt))) {
+          return ret;
+        }
+      }
+    } else {
+      avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+    }
+  } else {
+    ObExpr *avg_arg = ir_ctdef_->relevance_expr_->args_[sql::ObExprBM25::AVG_DOC_CNT_PARAM_IDX];
+    ObDatum *avg_datum = nullptr;
+    if (OB_NOT_NULL(avg_arg)) {
+      ObEvalCtx::BatchInfoScopeGuard guard(*eval_ctx);
+      guard.set_batch_idx(0);
+      if (OB_FAIL(avg_arg->eval(*eval_ctx, avg_datum))) {
+        return ret;
+      } else if (OB_NOT_NULL(avg_datum) && !avg_datum->is_null()) {
+        avg_doc_token_cnt = avg_datum->get_double();
+      }
+    }
+  }
+  if (avg_doc_token_cnt <= 0.0) {
+    avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+  }
+
+  // Post-read MVCC bracket before publishing to shared cache.
+  storage::ObTabletQuiescentState post_state;
+  const bool post_ok = use_plan_est
+      ? storage::ObTabletQuiescentInspector::inspect_tablet_for_read(
+            inv_idx_tablet_id_, query_scn, tx_desc_, post_state)
+      : storage::ObTabletQuiescentInspector::inspect_tablet_pair_for_read(
+            inv_idx_tablet_id_, total_doc_cnt_tablet_id_, query_scn, tx_desc_, post_state);
+  if (post_ok && stats_state.matches_snapshot(post_state)) {
+    cache_mgr.put_bm25_stats(stats_state.ls_id,
+                             inv_idx_tablet_id_,
+                             doc_cnt_tid,
+                             inv_scan_ctdef->schema_version_,
+                             ir_ctdef_->estimated_total_doc_cnt_,
+                             need_avg_est,
+                             can_skip_idx,
+                             stats_state,
+                             total_doc_cnt,
+                             avg_doc_token_cnt);
+  }
+
+  out_total_doc_cnt = total_doc_cnt;
+  out_avg_doc_token_cnt = avg_doc_token_cnt;
+  resolved = true;
+  return OB_SUCCESS;
+}
+
+int ObDASLegacyTRMergeIter::load_token_postings_cached(
+    const int64_t token_idx,
+    const storage::ObTabletQuiescentState &inv_state,
+    const share::SCN &query_scn,
+    std::shared_ptr<const storage::FtsTokenPostingSnapshot> &out_snap,
+    bool &loaded)
+{
+  int ret = OB_SUCCESS;
+  loaded = false;
+  out_snap.reset();
+
+  const ObDASScanCtDef *inv_scan_ctdef = ir_ctdef_->get_inv_idx_scan_ctdef();
+  if (OB_ISNULL(inv_scan_ctdef) || token_idx < 0 || token_idx >= query_tokens_.count()) {
+    return OB_SUCCESS;
+  }
+  const common::ObCollationType cs_type = ir_ctdef_->search_text_->obj_meta_.get_collation_type();
+  storage::ObFtsTabletCacheMgr &cache_mgr = storage::ObFtsTabletCacheMgr::get_instance();
+  if (cache_mgr.get_token_postings(inv_state.ls_id,
+                                   inv_idx_tablet_id_,
+                                   inv_scan_ctdef->schema_version_,
+                                   cs_type,
+                                   query_tokens_[token_idx],
+                                   inv_state,
+                                   out_snap)) {
+    loaded = true;
+    return OB_SUCCESS;
+  }
+
+  // Cache miss: full scan [token, MIN]..[token, MAX] once from storage via children_[token_idx].
+  if (OB_FAIL(ensure_scan_params_inited())) {
+    return ret;
+  }
+  if (token_idx >= inv_scan_params_.count() || OB_ISNULL(inv_scan_params_[token_idx])) {
+    return OB_SUCCESS;
+  }
+
+  ObEvalCtx *eval_ctx = ir_rtdef_->eval_ctx_;
+  ObExpr *id_expr = ir_ctdef_->inv_scan_domain_id_col_;
+  ObExpr *dl_expr = ir_ctdef_->inv_scan_doc_length_col_;
+  ObExpr *tf_expr = ir_ctdef_->relevance_expr_->args_[sql::ObExprBM25::RELATED_TOKEN_CNT_PARAM_IDX];
+  if (OB_ISNULL(eval_ctx) || OB_ISNULL(id_expr) || OB_ISNULL(dl_expr) || OB_ISNULL(tf_expr)) {
+    return OB_SUCCESS;
+  }
+  const int64_t max_batch = OB_MAX(eval_ctx->max_batch_size_, 1);
+  const bool need_eval_tf = (T_REF_COLUMN != tf_expr->type_);
+  if (need_eval_tf && OB_ISNULL(inline_skip_)) {
+    void *skip_buf = myself_allocator_.alloc(sql::ObBitVector::memory_size(max_batch));
+    if (OB_ISNULL(skip_buf)) {
+      return OB_ALLOCATE_MEMORY_FAILED;
+    }
+    inline_skip_ = sql::to_bit_vector(skip_buf);
+    inline_skip_->init(max_batch);
+  }
+
+  ObTableScanParam *scan_param = inv_scan_params_[token_idx];
+  ObNewRange full_range;
+  if (OB_FAIL(gen_inv_idx_scan_default_range(query_tokens_[token_idx], full_range))) {
+    return ret;
+  }
+  scan_param->key_ranges_.reuse();
+  scan_param->is_get_ = false;
+  scan_param->scan_flag_.scan_order_ = ObQueryFlag::Forward;
+  if (OB_FAIL(scan_param->key_ranges_.push_back(full_range))) {
+    return ret;
+  }
+
+  ObDASIter *scan_iter = children_[token_idx];
+  if (0 == child_scan_started_[static_cast<size_t>(token_idx)]) {
+    if (OB_FAIL(scan_iter->do_table_scan())) {
+      scan_param->key_ranges_.reuse();
+      return ret;
+    }
+    child_scan_started_[static_cast<size_t>(token_idx)] = 1;
+  } else if (OB_FAIL(scan_iter->rescan())) {
+    scan_param->key_ranges_.reuse();
+    return ret;
+  }
+
+  auto snap = std::make_shared<storage::FtsTokenPostingSnapshot>();
+  snap->tablet_sig = inv_state.tablet_sig;
+  snap->max_commit_scn = inv_state.max_commit_scn;
+  snap->schema_version = inv_scan_ctdef->schema_version_;
+
+  bool ok = true;
+  bool has_prev = false;
+  uint64_t prev_doc_id = 0;
+  bool iter_end = false;
+  const bool is_vec = eval_ctx->is_vectorized();
+  while (OB_SUCC(ret) && ok && !iter_end) {
+    int64_t sub_cnt = 0;
+    scan_iter->clear_evaluated_flag();
+    if (is_vec) {
+      ret = scan_iter->get_next_rows(sub_cnt, max_batch);
+      if (OB_ITER_END == ret) {
+        iter_end = true;
+        ret = OB_SUCCESS;
+      }
+    } else {
+      ret = scan_iter->get_next_row();
+      if (OB_ITER_END == ret) {
+        iter_end = true;
+        ret = OB_SUCCESS;
+        sub_cnt = 0;
+      } else if (OB_SUCC(ret)) {
+        sub_cnt = 1;
+      }
+    }
+    if (OB_FAIL(ret) || sub_cnt <= 0) {
+      continue;
+    }
+    if (snap->postings.size() + static_cast<size_t>(sub_cnt)
+        > storage::ObFtsTabletCacheMgr::kMaxSingleTokenPostings) {
+      ok = false;
+      break;
+    }
+    if (is_vec) {
+      if (need_eval_tf) {
+        tf_expr->get_evaluated_flags(*eval_ctx).reset(sub_cnt);
+        if (OB_FAIL(tf_expr->eval_batch(*eval_ctx, *inline_skip_, sub_cnt))) {
+          break;
+        }
+      }
+      const ObDatumVector id_vec = id_expr->locate_expr_datumvector(*eval_ctx);
+      const ObDatumVector dl_vec = dl_expr->locate_expr_datumvector(*eval_ctx);
+      const ObDatumVector tf_vec = tf_expr->locate_expr_datumvector(*eval_ctx);
+      for (int64_t r = 0; r < sub_cnt; ++r) {
+        const ObDatum *id_d = id_vec.at(r);
+        const ObDatum *dl_d = dl_vec.at(r);
+        const ObDatum *tf_d = tf_vec.at(r);
+        if (OB_UNLIKELY(id_d->is_null() || dl_d->is_null() || tf_d->is_null())) {
+          ok = false;
+          break;
+        }
+        const uint64_t doc_id = id_d->get_uint();
+        const uint64_t doc_len = dl_d->get_uint();
+        const uint64_t tf = tf_d->get_uint();
+        if (OB_UNLIKELY((has_prev && doc_id <= prev_doc_id)
+                        || tf > UINT32_MAX
+                        || doc_len > UINT32_MAX)) {
+          ok = false;
+          break;
+        }
+        has_prev = true;
+        prev_doc_id = doc_id;
+        snap->postings.push_back(storage::FtsPosting{
+            doc_id, static_cast<uint32_t>(tf), static_cast<uint32_t>(doc_len)});
+      }
+    } else {
+      ObDatum *tf_d = nullptr;
+      if (need_eval_tf) {
+        tf_expr->clear_evaluated_flag(*eval_ctx);
+        if (OB_FAIL(tf_expr->eval(*eval_ctx, tf_d))) {
+          break;
+        }
+      } else {
+        tf_d = &tf_expr->locate_expr_datum(*eval_ctx);
+      }
+      const ObDatum &id_d = id_expr->locate_expr_datum(*eval_ctx);
+      const ObDatum &dl_d = dl_expr->locate_expr_datum(*eval_ctx);
+      if (OB_UNLIKELY(id_d.is_null() || dl_d.is_null() || OB_ISNULL(tf_d) || tf_d->is_null())) {
+        ok = false;
+        break;
+      }
+      const uint64_t doc_id = id_d.get_uint();
+      const uint64_t doc_len = dl_d.get_uint();
+      const uint64_t tf = tf_d->get_uint();
+      if (OB_UNLIKELY((has_prev && doc_id <= prev_doc_id)
+                      || tf > UINT32_MAX
+                      || doc_len > UINT32_MAX)) {
+        ok = false;
+        break;
+      }
+      has_prev = true;
+      prev_doc_id = doc_id;
+      snap->postings.push_back(storage::FtsPosting{
+          doc_id, static_cast<uint32_t>(tf), static_cast<uint32_t>(doc_len)});
+    }
+  }
+
+  // Always leave children_[token_idx] clean for future rescans or legacy fallback.
+  int reuse_ret = scan_iter->reuse();
+  (void)reuse_das_iter_scan_param(inv_idx_tablet_id_, *scan_param);
+  if (OB_SUCC(ret) && OB_SUCCESS != reuse_ret) {
+    ret = reuse_ret;
+  }
+  if (OB_FAIL(ret) || !ok) {
+    return ret;
+  }
+
+  snap->build_blocks_and_size();
+
+  // Post-read MVCC bracket before publishing to shared cache.
+  storage::ObTabletQuiescentState post_inv_state;
+  if (storage::ObTabletQuiescentInspector::inspect_tablet_for_read(
+          inv_idx_tablet_id_, query_scn, tx_desc_, post_inv_state)
+      && inv_state.matches_snapshot(post_inv_state)) {
+    cache_mgr.put_token_postings(inv_state.ls_id,
+                                 inv_idx_tablet_id_,
+                                 inv_scan_ctdef->schema_version_,
+                                 cs_type,
+                                 query_tokens_[token_idx],
+                                 snap);
+  }
+  out_snap = std::move(snap);
+  loaded = true;
+  return OB_SUCCESS;
+}
+
+int ObDASLegacyTRMergeIter::try_run_inline_cache_lookup(
+    const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys,
+    const int64_t batch_size,
+    bool &handled)
+{
+  int ret = OB_SUCCESS;
+  handled = false;
+  use_inline_cache_ = false;
+  inline_batch_size_ = 0;
+  inline_output_pos_ = 0;
+
+  // Strict eligibility gates (#17 P0-1):
+  //   - function_lookup DAAT mode only (not topk / taat / boolean)
+  //   - standard 6-arg BM25 relevance expr & uint64 doc_id & doc_length
+  //   - no IR-level match_filter or pushed limit or flashback snapshot
+  if (!function_lookup_mode_
+      || !daat_mode_
+      || taat_mode_
+      || topk_mode_
+      || nullptr != boolean_compute_node_
+      || BOOLEAN_MODE == ir_ctdef_->mode_flag_
+      || nullptr != ir_ctdef_->match_filter_
+      || OB_ISNULL(ir_ctdef_->relevance_expr_)
+      || T_FUN_SYS_BM25 != ir_ctdef_->relevance_expr_->type_
+      || 6 != ir_ctdef_->relevance_expr_->arg_cnt_
+      || OB_ISNULL(ir_ctdef_->relevance_proj_col_)
+      || OB_ISNULL(ir_ctdef_->inv_scan_domain_id_col_)
+      || common::ObUInt64Type != ir_ctdef_->inv_scan_domain_id_col_->datum_meta_.type_
+      || OB_ISNULL(ir_ctdef_->inv_scan_doc_length_col_)
+      || common::ObUInt64Type != ir_ctdef_->inv_scan_doc_length_col_->datum_meta_.type_
+      || OB_ISNULL(ir_ctdef_->get_inv_idx_scan_ctdef())
+      || OB_ISNULL(ir_rtdef_->get_inv_idx_scan_rtdef())
+      || ir_rtdef_->get_inv_idx_scan_rtdef()->fb_snapshot_.is_valid()
+      || ir_rtdef_->get_inv_idx_scan_rtdef()->limit_param_.is_valid()
+      || OB_ISNULL(snapshot_)
+      || !snapshot_->core_.version_.is_valid_and_not_min()
+      || !inv_idx_tablet_id_.is_valid()
+      || (!ir_ctdef_->need_estimate_total_doc_cnt() && !total_doc_cnt_tablet_id_.is_valid())
+      || query_tokens_.count() <= 0
+      || batch_size <= 0) {
+    return OB_SUCCESS;
+  }
+
+  // Validate field_boost / dim_weights identically to create_sparse_retrieval_iter().
+  double field_boost = 1.0;
+  const bool has_dim_weights = (dim_weights_.count() >= 1);
+  if (has_dim_weights && dim_weights_.count() != query_tokens_.count()) {
+    return OB_ERR_UNEXPECTED;
+  }
+  if (OB_NOT_NULL(ir_ctdef_->field_boost_expr_)) {
+    ObDatum *boost_datum = nullptr;
+    if (OB_FAIL(ir_ctdef_->field_boost_expr_->eval(*ir_rtdef_->eval_ctx_, boost_datum))) {
+      return ret;
+    } else if (OB_ISNULL(boost_datum) || OB_UNLIKELY(boost_datum->is_null())) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "null field boost is");
+      return ret;
+    } else {
+      field_boost = boost_datum->get_double();
+      if (field_boost <= 0.0) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "field boost < 0 is");
+        return ret;
+      } else if (!has_dim_weights) {
+        return OB_ERR_UNEXPECTED;
+      } else {
+        for (int64_t i = 0; i < dim_weights_.count(); ++i) {
+          if (dim_weights_.at(i) <= 0.0) {
+            ret = OB_NOT_SUPPORTED;
+            LOG_USER_ERROR(OB_NOT_SUPPORTED, "token weight < 0 is");
+            return ret;
+          }
+        }
+      }
+    }
+  }
+
+  // Fail-closed MVCC check on `_fts_index` tablet before reading/loading cache.
+  const share::SCN query_scn = snapshot_->core_.version_;
+  storage::ObTabletQuiescentState inv_state;
+  if (!storage::ObTabletQuiescentInspector::inspect_tablet_for_read(
+          inv_idx_tablet_id_, query_scn, tx_desc_, inv_state)) {
+    return OB_SUCCESS;
+  }
+
+  // Validate candidate doc_ids (non-NULL and valid orig_idx).
+  for (int64_t j = 0; j < batch_size; ++j) {
+    const auto &entry = virtual_rangekeys.at(j);
+    if (OB_UNLIKELY(entry.first.get_datum().is_null()
+                    || entry.second < 0
+                    || entry.second >= batch_size)) {
+      return OB_SUCCESS;
+    }
+  }
+
+  int64_t total_doc_cnt = 0;
+  double avg_doc_token_cnt = sql::ObExprBM25::DEFAULT_AVG_DOC_TOKEN_CNT;
+  bool stats_resolved = false;
+  if (OB_FAIL(resolve_bm25_stats_cached(
+          inv_state, query_scn, total_doc_cnt, avg_doc_token_cnt, stats_resolved))) {
+    return ret;
+  } else if (!stats_resolved) {
+    return OB_SUCCESS;
+  }
+
+  const int64_t token_cnt = query_tokens_.count();
+  ObSEArray<std::shared_ptr<const storage::FtsTokenPostingSnapshot>, 8> token_snaps;
+  if (OB_FAIL(token_snaps.reserve(token_cnt))) {
+    return ret;
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < token_cnt; ++i) {
+    std::shared_ptr<const storage::FtsTokenPostingSnapshot> snap;
+    bool loaded = false;
+    if (OB_FAIL(load_token_postings_cached(i, inv_state, query_scn, snap, loaded))) {
+      return ret;
+    } else if (!loaded || nullptr == snap) {
+      return OB_SUCCESS;
+    } else if (OB_FAIL(token_snaps.push_back(std::move(snap)))) {
+      return ret;
+    }
+  }
+
+  // Prepare output arrays indexed by original input row order [0..batch_size-1].
+  inline_doc_ids_.resize(static_cast<size_t>(batch_size));
+  inline_scores_.assign(static_cast<size_t>(batch_size), 0.0);
+  const int64_t min_should_match = ir_rtdef_->minimum_should_match_;
+  const bool check_min_should_match = (min_should_match > 1);
+  if (check_min_should_match) {
+    inline_matched_cnt_.assign(static_cast<size_t>(batch_size), 0U);
+  }
+  for (int64_t j = 0; j < batch_size; ++j) {
+    const auto &entry = virtual_rangekeys.at(j);
+    inline_doc_ids_[static_cast<size_t>(entry.second)] = entry.first.get_datum().get_uint();
+  }
+
+  // Adaptive intersection (linear merge when P <= 4*B, galloping binary search when P > 4*B)
+  // with exact IEEE-754 ObExprBM25 math matching ObTextRetrievalTokenIter + ObSRDaaTIterImpl.
+  for (int64_t i = 0; i < token_cnt; ++i) {
+    const storage::FtsTokenPostingSnapshot &snap = *token_snaps.at(i);
+    const size_t posting_cnt = snap.postings.size();
+    if (0 == posting_cnt) {
+      continue;
+    }
+    double token_weight = sql::ObExprBM25::query_token_weight(snap.logical_df, total_doc_cnt);
+    if (has_dim_weights) {
+      token_weight = token_weight * field_boost * dim_weights_.at(i);
+    }
+    const storage::FtsPosting *p = snap.postings.data();
+    size_t pi = 0;
+    int64_t bi = 0;
+    if (posting_cnt <= static_cast<size_t>(batch_size) * 4U) {
+      while (pi < posting_cnt && bi < batch_size) {
+        const uint64_t qid = virtual_rangekeys.at(bi).first.get_datum().get_uint();
+        const uint64_t pid = p[pi].doc_id;
+        if (pid < qid) {
+          ++pi;
+        } else if (pid > qid) {
+          ++bi;
+        } else {
+          const double norm_len = static_cast<double>(p[pi].doc_len) / avg_doc_token_cnt;
+          const double contrib = token_weight * sql::ObExprBM25::doc_token_weight(p[pi].tf, norm_len);
+          do {
+            const size_t orig = static_cast<size_t>(virtual_rangekeys.at(bi).second);
+            inline_scores_[orig] += contrib;
+            if (check_min_should_match) {
+              ++inline_matched_cnt_[orig];
+            }
+            ++bi;
+          } while (bi < batch_size && virtual_rangekeys.at(bi).first.get_datum().get_uint() == pid);
+          ++pi;
+        }
+      }
+    } else {
+      while (pi < posting_cnt && bi < batch_size) {
+        const uint64_t qid = virtual_rangekeys.at(bi).first.get_datum().get_uint();
+        if (p[pi].doc_id < qid) {
+          size_t step = 1;
+          size_t lo = pi;
+          size_t hi = pi + step;
+          while (hi < posting_cnt && p[hi].doc_id < qid) {
+            lo = hi;
+            step <<= 1;
+            hi = pi + step;
+          }
+          if (hi > posting_cnt) {
+            hi = posting_cnt;
+          }
+          while (lo < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (p[mid].doc_id < qid) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          pi = lo;
+          if (pi >= posting_cnt) {
+            break;
+          }
+        }
+        if (p[pi].doc_id == qid) {
+          const double norm_len = static_cast<double>(p[pi].doc_len) / avg_doc_token_cnt;
+          const double contrib = token_weight * sql::ObExprBM25::doc_token_weight(p[pi].tf, norm_len);
+          do {
+            const size_t orig = static_cast<size_t>(virtual_rangekeys.at(bi).second);
+            inline_scores_[orig] += contrib;
+            if (check_min_should_match) {
+              ++inline_matched_cnt_[orig];
+            }
+            ++bi;
+          } while (bi < batch_size && virtual_rangekeys.at(bi).first.get_datum().get_uint() == qid);
+          ++pi;
+        } else {
+          ++bi;
+        }
+      }
+    }
+  }
+
+  if (check_min_should_match) {
+    for (int64_t orig = 0; orig < batch_size; ++orig) {
+      if (static_cast<int64_t>(inline_matched_cnt_[static_cast<size_t>(orig)]) < min_should_match) {
+        inline_scores_[static_cast<size_t>(orig)] = 0.0;
+      }
+    }
+  }
+
+  use_inline_cache_ = true;
+  inline_batch_size_ = batch_size;
+  inline_output_pos_ = 0;
+  handled = true;
+  return OB_SUCCESS;
+}
+
+int ObDASLegacyTRMergeIter::project_inline_result_row()
+{
+  int ret = OB_SUCCESS;
+  if (inline_output_pos_ >= inline_batch_size_) {
+    ret = OB_ITER_END;
+  } else {
+    ObEvalCtx *eval_ctx = ir_rtdef_->eval_ctx_;
+    ObExpr *id_proj_expr = ir_ctdef_->inv_scan_domain_id_col_;
+    ObExpr *rel_proj_expr = ir_ctdef_->relevance_proj_col_;
+    id_proj_expr->locate_datum_for_write(*eval_ctx).set_uint(
+        inline_doc_ids_[static_cast<size_t>(inline_output_pos_)]);
+    id_proj_expr->set_evaluated_projected(*eval_ctx);
+    rel_proj_expr->locate_datum_for_write(*eval_ctx).set_double(
+        inline_scores_[static_cast<size_t>(inline_output_pos_)]);
+    rel_proj_expr->set_evaluated_projected(*eval_ctx);
+    ++inline_output_pos_;
+  }
+  return ret;
+}
+
+int ObDASLegacyTRMergeIter::project_inline_results_batch(int64_t &count, int64_t capacity)
+{
+  int ret = OB_SUCCESS;
+  count = 0;
+  if (inline_output_pos_ >= inline_batch_size_) {
+    return OB_ITER_END;
+  }
+  ObEvalCtx *eval_ctx = ir_rtdef_->eval_ctx_;
+  ObEvalCtx::BatchInfoScopeGuard guard(*eval_ctx);
+  ObExpr *id_proj_expr = ir_ctdef_->inv_scan_domain_id_col_;
+  ObExpr *rel_proj_expr = ir_ctdef_->relevance_proj_col_;
+  sql::ObBitVector &id_flags = id_proj_expr->get_evaluated_flags(*eval_ctx);
+  sql::ObBitVector &rel_flags = rel_proj_expr->get_evaluated_flags(*eval_ctx);
+  const int64_t n = std::min(capacity, inline_batch_size_ - inline_output_pos_);
+  for (int64_t i = 0; i < n; ++i) {
+    const size_t pos = static_cast<size_t>(inline_output_pos_ + i);
+    guard.set_batch_idx(i);
+    id_proj_expr->locate_datum_for_write(*eval_ctx).set_uint(inline_doc_ids_[pos]);
+    id_flags.set(i);
+    rel_proj_expr->locate_datum_for_write(*eval_ctx).set_double(inline_scores_[pos]);
+    rel_flags.set(i);
+  }
+  count = n;
+  inline_output_pos_ += n;
+  id_proj_expr->set_evaluated_projected(*eval_ctx);
+  rel_proj_expr->set_evaluated_projected(*eval_ctx);
+  if (inline_output_pos_ >= inline_batch_size_) {
+    ret = OB_ITER_END;
+  }
+  return ret;
+}
+
 int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys, const int64_t batch_size)
 {
   int ret = OB_SUCCESS;
   check_rangekey_inited_ = true;
+  use_inline_cache_ = false;
+  inline_batch_size_ = 0;
+  inline_output_pos_ = 0;
   if (OB_UNLIKELY(!function_lookup_mode_)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (nullptr == sparse_retrieval_iter_) {
-    if (OB_FAIL(init_das_iter_scan_params())) {
-    } else if (OB_FAIL(create_dim_iters())) {
-    } else if (OB_FAIL(create_sparse_retrieval_iter())) {
+  } else {
+    bool handled_inline = false;
+    if (OB_FAIL(try_run_inline_cache_lookup(virtual_rangekeys, batch_size, handled_inline))) {
+      return ret;
+    } else if (handled_inline) {
+      return OB_SUCCESS;
+    }
+    if (nullptr == sparse_retrieval_iter_) {
+      if (OB_FAIL(ensure_scan_params_inited())) {
+      } else if (OB_FAIL(create_dim_iters())) {
+      } else if (OB_FAIL(create_sparse_retrieval_iter())) {
+      }
     }
   }
   if (OB_FAIL(ret) || 0 == query_tokens_.count()) {
@@ -865,10 +1562,12 @@ int ObDASLegacyTRMergeIter::do_table_scan()
   int ret = OB_SUCCESS;
   if (IS_NOT_INIT) {
     ret = OB_NOT_INIT;
+  } else if (use_inline_cache_) {
+    return OB_SUCCESS;
   } else {
     if (function_lookup_mode_) {
       // skip the following, which should have been done
-    } else if (OB_FAIL(init_das_iter_scan_params())) {
+    } else if (OB_FAIL(ensure_scan_params_inited())) {
     } else if (OB_FAIL(create_dim_iters())) {
     } else if (OB_FAIL(create_sparse_retrieval_iter())) {
     } else if (OB_FAIL(set_children_iter_rangekey())) {
@@ -876,6 +1575,8 @@ int ObDASLegacyTRMergeIter::do_table_scan()
     if (OB_FAIL(ret)) {
     } else if (OB_UNLIKELY(!check_rangekey_inited_)) {
       ret = OB_ERR_UNEXPECTED;
+    } else if (child_scan_started_.size() < static_cast<size_t>(children_cnt_)) {
+      child_scan_started_.resize(static_cast<size_t>(children_cnt_), 0);
     }
     const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
     const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
@@ -885,7 +1586,12 @@ int ObDASLegacyTRMergeIter::do_table_scan()
         // using inv_agg_params_[i]->key_ranges_; inv_idx_agg_iter_ itself is never read.
         continue;
       }
-      if (OB_FAIL(children_[i]->do_table_scan())) {
+      if (0 == child_scan_started_[static_cast<size_t>(i)]) {
+        if (OB_FAIL(children_[i]->do_table_scan())) {
+        } else {
+          child_scan_started_[static_cast<size_t>(i)] = 1;
+        }
+      } else if (OB_FAIL(children_[i]->rescan())) {
       }
     }
   }
@@ -909,8 +1615,76 @@ int ObDASLegacyTRMergeIter::reuse_das_iter_scan_param(const ObTabletID &tablet_i
 int ObDASLegacyTRMergeIter::inner_reuse()
 {
   int ret = OB_SUCCESS;
+  const bool was_inline = use_inline_cache_;
+  use_inline_cache_ = false;
+  inline_batch_size_ = 0;
+  inline_output_pos_ = 0;
+
   if (IS_NOT_INIT) {
     ret = OB_NOT_INIT;
+  } else if (was_inline) {
+    // Fast inline path either never created legacy sparse_retrieval_iter_ or did not
+    // scan legacy children during this batch (cold-load scans already called reuse()).
+    // However, on a partition/tablet switch we MUST update scan params, clear
+    // skip_total_doc_cnt_rescan_, and invoke reuse() on every started child so
+    // ObDASScanIter / ObTableScanIterator runs reset_for_switch() before rescan().
+    const bool doc_cnt_tablet_changed =
+        OB_NOT_NULL(total_doc_cnt_scan_param_)
+        && total_doc_cnt_scan_param_->tablet_id_.is_valid()
+        && total_doc_cnt_scan_param_->tablet_id_ != total_doc_cnt_tablet_id_;
+    if (inv_idx_tablet_switched_ || doc_cnt_tablet_changed) {
+      skip_total_doc_cnt_rescan_ = false;
+      if (OB_NOT_NULL(total_doc_cnt_scan_param_)) {
+        if (OB_FAIL(reuse_das_iter_scan_param(total_doc_cnt_tablet_id_, *total_doc_cnt_scan_param_))) {
+        }
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < inv_scan_params_.count(); ++i) {
+        if (OB_NOT_NULL(inv_scan_params_[i])) {
+          if (OB_FAIL(reuse_das_iter_scan_param(inv_idx_tablet_id_, *inv_scan_params_[i]))) {
+          }
+        }
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < inv_agg_params_.count(); ++i) {
+        if (OB_NOT_NULL(inv_agg_params_[i])) {
+          if (OB_FAIL(reuse_das_iter_scan_param(inv_idx_tablet_id_, *inv_agg_params_[i]))) {
+          }
+        }
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < block_max_scan_params_.count(); ++i) {
+        if (OB_NOT_NULL(block_max_scan_params_[i])) {
+          if (OB_FAIL(reuse_das_iter_scan_param(inv_idx_tablet_id_, *block_max_scan_params_[i]))) {
+          }
+        }
+      }
+      const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
+      const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
+      for (int64_t i = 0; OB_SUCC(ret) && i < children_cnt_; ++i) {
+        if (has_inv_agg && i >= dim_iter_cnt && i < 2 * dim_iter_cnt) {
+          continue;
+        }
+        if (static_cast<size_t>(i) < child_scan_started_.size()
+            && 0 != child_scan_started_[static_cast<size_t>(i)]) {
+          if (OB_FAIL(children_[i]->reuse())) {
+          }
+        }
+      }
+      if (OB_SUCC(ret)) {
+        if (OB_NOT_NULL(sparse_retrieval_iter_)) {
+          sparse_retrieval_iter_->reuse(true);
+        }
+        for (int64_t i = 0; i < inv_agg_params_.count(); ++i) {
+          if (OB_NOT_NULL(inv_agg_params_[i])) {
+            inv_agg_params_[i]->need_switch_param_ = false;
+          }
+        }
+      }
+    }
+    if (OB_NOT_NULL(mem_context_)) {
+      mem_context_->reset_remain_one_page();
+    }
+    inv_idx_tablet_switched_ = false;
+    check_rangekey_inited_ = false;
+    return ret;
   } else if (OB_ISNULL(sparse_retrieval_iter_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (query_tokens_.count() > 0) {
@@ -945,6 +1719,10 @@ int ObDASLegacyTRMergeIter::inner_reuse()
       if (skip_total_doc_cnt_rescan_ && i == children_cnt_ - 1) {
         continue;
       }
+      if (static_cast<size_t>(i) < child_scan_started_.size()
+          && 0 == child_scan_started_[static_cast<size_t>(i)]) {
+        continue;
+      }
       if (OB_FAIL(children_[i]->reuse())) {
       }
     }
@@ -972,12 +1750,17 @@ int ObDASLegacyTRMergeIter::rescan()
   int ret = OB_SUCCESS;
   if (IS_NOT_INIT) {
     ret = OB_NOT_INIT;
+  } else if (use_inline_cache_) {
+    return OB_SUCCESS;
   } else if (OB_ISNULL(sparse_retrieval_iter_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (!function_lookup_mode_ && OB_FAIL(set_children_iter_rangekey())) {
   } else if (OB_UNLIKELY(!check_rangekey_inited_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
+    if (child_scan_started_.size() < static_cast<size_t>(children_cnt_)) {
+      child_scan_started_.resize(static_cast<size_t>(children_cnt_), 0);
+    }
     const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
     const bool has_inv_agg = ir_ctdef_->need_inv_idx_agg();
     for (int64_t i = 0; OB_SUCC(ret) && i < children_cnt_; ++i) {
@@ -987,12 +1770,24 @@ int ObDASLegacyTRMergeIter::rescan()
       if (skip_total_doc_cnt_rescan_ && i == children_cnt_ - 1) {
         continue;
       }
-      // TODO: update scan param
-      if (OB_FAIL(children_[i]->rescan())) {
+      if (0 == child_scan_started_[static_cast<size_t>(i)]) {
+        if (OB_FAIL(children_[i]->do_table_scan())) {
+        } else {
+          child_scan_started_[static_cast<size_t>(i)] = 1;
+        }
+      } else if (OB_FAIL(children_[i]->rescan())) {
       }
     }
   }
   return ret;
+}
+
+void ObDASLegacyTRMergeIter::release_inline_buffers()
+{
+  std::vector<uint64_t>().swap(inline_doc_ids_);
+  std::vector<double>().swap(inline_scores_);
+  std::vector<uint32_t>().swap(inline_matched_cnt_);
+  std::vector<uint8_t>().swap(child_scan_started_);
 }
 
 int ObDASLegacyTRMergeIter::inner_release()
@@ -1058,6 +1853,13 @@ int ObDASLegacyTRMergeIter::inner_release()
   topk_limit_ = 0;
   inv_idx_tablet_switched_ = false;
   is_inited_ = false;
+  scan_params_inited_ = false;
+  doc_length_est_param_inited_ = false;
+  use_inline_cache_ = false;
+  inline_batch_size_ = 0;
+  inline_output_pos_ = 0;
+  release_inline_buffers();
+  inline_skip_ = nullptr;
   return ret;
 }
 
@@ -1066,6 +1868,8 @@ int ObDASLegacyTRMergeIter::inner_get_next_row()
   int ret = OB_SUCCESS;
   if (IS_NOT_INIT) {
     ret = OB_NOT_INIT;
+  } else if (use_inline_cache_) {
+    ret = project_inline_result_row();
   } else if (OB_ISNULL(sparse_retrieval_iter_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
@@ -1079,6 +1883,12 @@ int ObDASLegacyTRMergeIter::inner_get_next_rows(int64_t &count, int64_t capacity
   int ret = OB_SUCCESS;
   if (IS_NOT_INIT) {
     ret = OB_NOT_INIT;
+  } else if (use_inline_cache_) {
+    if (OB_UNLIKELY(0 == capacity)) {
+      count = 0;
+    } else {
+      ret = project_inline_results_batch(count, capacity);
+    }
   } else if (OB_ISNULL(sparse_retrieval_iter_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_UNLIKELY(0 == capacity)) {
@@ -1476,7 +2286,11 @@ public:
         const int ret = iter_->release();
         if (OB_SUCCESS != ret) {
         }
+      } else {
+        iter_->release_inline_buffers();
       }
+      // NOTE: Do NOT call iter_->~ObDASLegacyTRMergeIter(): ~ObDASIter()
+      // unconditionally invokes release() -> pure-virtual inner_release().
       allocator->free(iter_);
       iter_ = nullptr;
     }
@@ -1533,10 +2347,66 @@ struct ObDASLegacyTextRetrievalRegistration
 // absent, the query dispatcher fails closed with OB_NOT_INIT.
 ObDASLegacyTextRetrievalRegistration g_text_retrieval_registration;
 
+bool lookup_rowkey_doc_cache_hook(
+    const common::ObTabletID &tablet_id,
+    int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const common::ObIArray<common::ObNewRange> &ranges,
+    uint64_t *out_doc_ids,
+    ObDASRowkeyDocCacheState &pre_state)
+{
+  pre_state.reset();
+  storage::ObTabletQuiescentState state;
+  if (!storage::ObTabletQuiescentInspector::inspect_tablet_for_read(
+          tablet_id, query_scn, tx_desc, state)) {
+    return false;
+  }
+  pre_state.valid_ = true;
+  pre_state.ls_id_ = state.ls_id.id();
+  pre_state.tablet_sig_ = state.tablet_sig;
+  pre_state.max_commit_scn_val_ = state.max_commit_scn.is_valid()
+      ? state.max_commit_scn.get_val_for_sql() : 0ULL;
+  return storage::ObFtsTabletCacheMgr::get_instance().lookup_rowkey_docs(
+      state.ls_id, tablet_id, schema_version, state, ranges, out_doc_ids);
+}
+
+void populate_rowkey_doc_cache_hook(
+    const common::ObTabletID &tablet_id,
+    int64_t schema_version,
+    const share::SCN &query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    const ObDASRowkeyDocCacheState &pre_state,
+    const common::ObIArray<common::ObNewRange> &ranges,
+    const uint64_t *doc_ids,
+    int64_t count)
+{
+  if (!pre_state.valid_ || count <= 0) {
+    return;
+  }
+  storage::ObTabletQuiescentState post_state;
+  if (!storage::ObTabletQuiescentInspector::inspect_tablet_for_read(
+          tablet_id, query_scn, tx_desc, post_state)) {
+    return;
+  }
+  const uint64_t post_scn_val = post_state.max_commit_scn.is_valid()
+      ? post_state.max_commit_scn.get_val_for_sql() : 0ULL;
+  if (post_state.ls_id.id() != pre_state.ls_id_
+      || post_state.tablet_sig != pre_state.tablet_sig_
+      || post_scn_val != pre_state.max_commit_scn_val_) {
+    return;
+  }
+  storage::ObFtsTabletCacheMgr::get_instance().populate_rowkey_docs(
+      post_state.ls_id, tablet_id, schema_version, post_state, ranges, doc_ids, count);
+}
+
 } // namespace
 
 int install_legacy_das_text_retrieval_engine()
 {
+  install_das_rowkey_doc_cache_hooks(
+      lookup_rowkey_doc_cache_hook,
+      populate_rowkey_doc_cache_hook);
   return install_das_text_retrieval_engine_factory(
       create_legacy_text_retrieval_engine,
       build_legacy_text_retrieval_query);

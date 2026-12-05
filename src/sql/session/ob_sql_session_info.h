@@ -538,6 +538,20 @@ public:
     return ret;
   }
   int64_t get_ps_session_info_size() const { return ps_session_info_map_.size(); }
+  bool is_clean_for_inline_quit()
+  {
+    return is_inited_
+        && !get_is_deserialized()
+        && !has_temp_table_flag_
+        && !has_accessed_session_level_temp_table_
+        && !has_tx_level_temp_table()
+        && !has_ai_task_wakeup_pending()
+        && !got_user_conn_res_
+        && !pl_cursor_cache_.is_inited()
+        && OB_ISNULL(piece_cache_)
+        && (!ps_session_info_map_.created() || 0 == ps_session_info_map_.size())
+        && (!package_state_map_.created() || 0 == package_state_map_.size());
+  }
   pl::ObPLCursorInfo *get_pl_implicit_cursor();
 
   pl::ObPLSqlCodeInfo *get_pl_sqlcode_info();

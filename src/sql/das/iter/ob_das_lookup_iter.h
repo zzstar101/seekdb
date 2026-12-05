@@ -17,6 +17,7 @@
 #ifndef OBDEV_SRC_SQL_DAS_ITER_OB_DAS_LOOKUP_ITER_H_
 #define OBDEV_SRC_SQL_DAS_ITER_OB_DAS_LOOKUP_ITER_H_
 
+#include "common/ob_tablet_id.h"
 #include "sql/das/iter/ob_das_iter.h"
 #include "lib/utility/ob_tracepoint.h"
 namespace oceanbase
@@ -29,6 +30,15 @@ class ObDASBaseCtDef;
 class ObDASBaseRtDef;
 class ObDASScanCtDef;
 class ObDASScanRtDef;
+class ObDASHNSWScanIter;
+
+int hnsw_iter_ensure_fused_result_ready(ObDASHNSWScanIter &iter, bool is_vectorized);
+bool hnsw_iter_has_fused_data_rows(const ObDASHNSWScanIter &iter);
+int hnsw_iter_get_next_fused_row(ObDASHNSWScanIter &iter);
+int hnsw_iter_get_next_fused_rows(ObDASHNSWScanIter &iter, int64_t &count, int64_t capacity);
+bool hnsw_iter_did_pre_filter_on_main_table(const ObDASHNSWScanIter &iter);
+const common::ObTabletID &hnsw_iter_get_vid_rowkey_tablet_id(const ObDASHNSWScanIter &iter);
+const common::ObTabletID &hnsw_iter_get_rowkey_vid_tablet_id(const ObDASHNSWScanIter &iter);
 
 struct ObDASLookupIterParam : public ObDASIterParam
 {
@@ -82,9 +92,13 @@ public:
       state_(INDEX_SCAN),
       index_end_(false),
       default_batch_row_count_(0),
-      lookup_memctx_()
+      lookup_memctx_(),
+      vec_fused_hnsw_iter_(nullptr),
+      vec_fused_checked_(false)
   {}
   virtual ~ObDASLookupIter() {}
+
+  void set_vec_fused_hnsw_iter(ObDASHNSWScanIter *iter) { vec_fused_hnsw_iter_ = iter; }
 
   INHERIT_TO_STRING_KV("ObDASIter", ObDASIter, K_(state), K_(index_end), K_(default_batch_row_count));
 
@@ -99,6 +113,13 @@ protected:
   virtual int add_rowkeys(int64_t count) = 0;
   virtual int do_index_lookup() = 0;
   virtual int check_index_lookup() = 0;
+  virtual int try_vid_cache_lookup(bool &cache_hit) { cache_hit = false; return common::OB_SUCCESS; }
+  virtual int get_next_vid_cache_row() { return common::OB_ERR_UNEXPECTED; }
+  virtual int get_next_vid_cache_rows(int64_t &count, int64_t capacity)
+  {
+    UNUSEDx(count, capacity);
+    return common::OB_ERR_UNEXPECTED;
+  }
 
 protected:
   enum LookupState : uint32_t
@@ -106,6 +127,8 @@ protected:
     INDEX_SCAN,
     DO_LOOKUP,
     OUTPUT_ROWS,
+    VID_CACHE_OUTPUT,
+    FUSED_OUTPUT,
     FINISHED
   };
 
@@ -125,6 +148,8 @@ protected:
   int build_trans_info_datum(const ObExpr *trans_info_expr, ObDatum *&datum_ptr);
   common::ObArenaAllocator &get_arena_allocator() { return lookup_memctx_->get_arena_allocator(); }
   lib::MemoryContext lookup_memctx_;
+  ObDASHNSWScanIter *vec_fused_hnsw_iter_;
+  bool vec_fused_checked_;
 };
 
 }  // namespace sql

@@ -604,6 +604,7 @@ STORAGE_UNITY_GROUPS = [
             "src/storage/retrieval/ob_block_max_iter.cpp",
             "src/storage/retrieval/ob_block_stat_collector.cpp",
             "src/storage/retrieval/ob_block_stat_iter.cpp",
+            "src/storage/retrieval/ob_fts_tablet_cache.cpp",
             "src/storage/retrieval/ob_inv_idx_param_estimator.cpp",
             "src/storage/retrieval/ob_sparse_bmw_iter.cpp",
             "src/storage/retrieval/ob_sparse_daat_iter.cpp",

@@ -36,6 +36,7 @@
 #include "storage/tx/ob_ts_mgr.h"
 #include "storage/ls/ob_ls.h"
 #include "storage/tx_storage/ob_ls_service.h"
+#include "storage/retrieval/ob_tablet_quiescent_inspector.h"
 
 namespace oceanbase
 {
@@ -182,9 +183,39 @@ OB_DEF_DESERIALIZE(ObVectorIndexParam)
   return ret;
 }
 
+void ObMergedFilterSnapshot::dec_ref_and_release()
+{
+  if (0 == ATOMIC_SAF(&ref_cnt_, 1)) {
+    if (OB_NOT_NULL(insert_bitmap_)) {
+      lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPA"));
+      roaring::api::roaring64_bitmap_free(insert_bitmap_);
+      insert_bitmap_ = nullptr;
+    }
+    if (OB_NOT_NULL(delete_bitmap_)) {
+      lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPB"));
+      roaring::api::roaring64_bitmap_free(delete_bitmap_);
+      delete_bitmap_ = nullptr;
+    }
+    if (OB_NOT_NULL(ins_flat_bits_)) {
+      ob_free(ins_flat_bits_);
+      ins_flat_bits_ = nullptr;
+    }
+    if (OB_NOT_NULL(del_flat_bits_)) {
+      ob_free(del_flat_bits_);
+      del_flat_bits_ = nullptr;
+    }
+    this->~ObMergedFilterSnapshot();
+    ob_free(this);
+  }
+}
+
 ObVectorQueryAdaptorResultContext::~ObVectorQueryAdaptorResultContext() {
   status_ = PVQ_START;
   flag_ = PVQP_MAX;
+  if (OB_NOT_NULL(merged_snap_)) {
+    merged_snap_->dec_ref_and_release();
+    merged_snap_ = nullptr;
+  }
   if (OB_NOT_NULL(bitmaps_)) {
     if (OB_NOT_NULL(bitmaps_->insert_bitmap_)) {
       lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPA"));
@@ -463,7 +494,7 @@ ObPluginVectorIndexAdaptor::ObPluginVectorIndexAdaptor(common::ObIAllocator *all
     rowkey_vid_table_id_(OB_INVALID_ID), vid_rowkey_table_id_(OB_INVALID_ID),
     ref_cnt_(0), idle_cnt_(0), mem_check_cnt_(0), is_mem_limited_(false), all_vsag_use_mem_(nullptr), allocator_(allocator),
     parent_mem_ctx_(entity), index_identity_(), follower_sync_statistics_(), is_in_opt_task_(false), need_be_optimized_(false), extra_info_column_count_(0),
-    query_lock_(), reload_finish_(false), sparse_vector_type_(nullptr), is_need_vid_(true), last_embedding_time_(ObTimeUtility::fast_current_time())
+    query_lock_(), reload_finish_(false), sparse_vector_type_(nullptr), is_need_vid_(true), last_embedding_time_(ObTimeUtility::fast_current_time()), merged_snap_rwlock_(), merged_snap_(nullptr), vbitmap_version_(0)
 {
 }
 
@@ -471,6 +502,10 @@ ObPluginVectorIndexAdaptor::~ObPluginVectorIndexAdaptor()
 {
   int ret = OB_SUCCESS;
   LOG_INFO("destruct adaptor and free resources", K(is_complete()), K(this), KPC(this), K(lbt())); // remove later
+  if (OB_NOT_NULL(merged_snap_)) {
+    merged_snap_->dec_ref_and_release();
+    merged_snap_ = nullptr;
+  }
   // inc
   if (OB_NOT_NULL(incr_data_)
       && (OB_FAIL(try_free_memdata_resource(VIRT_INC, incr_data_, allocator_)))) {
@@ -821,6 +856,7 @@ int ObPluginVectorIndexAdaptor::init_mem_data(ObVectorIndexRecordType type, ObVe
         } else {
           incr_data_->bitmap_->delete_bitmap_ = nullptr;
           incr_data_->set_inited(); // should release memory if fail
+          bump_vbitmap_version();
         }
         LOG_INFO("create incr index success.", K(ret), KP(incr_data_->index_), K(lbt())); // remove later
       }
@@ -852,6 +888,7 @@ int ObPluginVectorIndexAdaptor::init_mem_data(ObVectorIndexRecordType type, ObVe
         }
         if (OB_SUCC(ret)) {
           vbitmap_data_->set_inited();
+          bump_vbitmap_version();
         }
       }
 
@@ -896,6 +933,7 @@ int ObPluginVectorIndexAdaptor::init_mem_data(ObVectorIndexRecordType type, ObVe
 
       if (OB_SUCC(ret)) {
         snap_data_->set_inited();
+      bump_vbitmap_version();
         LOG_INFO("create snap data success.", K(ret), KP(snap_data_->index_), K(lbt())); // remove later
       }
       if (OB_FAIL(ret)) {
@@ -952,6 +990,7 @@ int ObPluginVectorIndexAdaptor::init_snap_data_without_lock(ObVectorIndexAlgorit
 
     if (OB_SUCC(ret)) {
       snap_data_->set_inited();
+      bump_vbitmap_version();
       LOG_INFO("create snap data success.", K(ret), KP(snap_data_->index_));
     }
     if (OB_FAIL(ret)) {
@@ -981,6 +1020,7 @@ int ObPluginVectorIndexAdaptor::init_hnswsq_mem_data()
       snap_data_->vid_array_->set_attr(ObMemAttr("VecIdxHNSWSQ"));
       snap_data_->vec_array_->set_attr(ObMemAttr("VecIdxHNSWSQ"));
       snap_data_->set_inited();
+      bump_vbitmap_version();
     }
     if (OB_FAIL(ret)) {
       free_hnswsq_array_data(snap_data_, get_allocator());
@@ -1135,6 +1175,7 @@ int ObPluginVectorIndexAdaptor::init_vbitmap_scn_after_snapshot_build(const shar
   } else {
     TCWLockGuard lock_guard(vbitmap_data_->mem_data_rwlock_);
     vbitmap_data_->scn_ = snapshot_scn;
+    bump_vbitmap_version();
   }
   return ret;
 }
@@ -1296,6 +1337,7 @@ void ObPluginVectorIndexAdaptor::inc_delta_dml_seq()
   if (OB_NOT_NULL(incr_data_)) {
     ATOMIC_AAF(&incr_data_->delta_dml_seq_, 1);
   }
+  bump_vbitmap_version();
 }
 
 uint64_t ObPluginVectorIndexAdaptor::get_delta_dml_seq() const
@@ -1557,6 +1599,284 @@ void ObPluginVectorIndexAdaptor::try_populate_delta_bitmap_cache(ObVectorQueryAd
   }
   if (OB_NOT_NULL(new_del)) {
     roaring::api::roaring64_bitmap_free(new_del);
+  }
+}
+
+static void try_build_flat_bitset(const roaring::api::roaring64_bitmap_t *bm,
+                                  const uint64_t card,
+                                  uint8_t *&out_bits,
+                                  uint64_t &out_base,
+                                  uint64_t &out_cap)
+{
+  out_bits = nullptr;
+  out_base = 0;
+  out_cap = 0;
+  if (OB_ISNULL(bm) || 0 == card) {
+    return;
+  }
+  const uint64_t min_v = roaring::api::roaring64_bitmap_minimum(bm);
+  const uint64_t max_v = roaring::api::roaring64_bitmap_maximum(bm);
+  if (max_v < min_v || (max_v - min_v) >= ObMergedFilterSnapshot::MAX_FLAT_BITSET_BITS) {
+    return;
+  }
+  const uint64_t span = (max_v - min_v) + 1ULL;
+  const uint64_t byte_len = (span + 7ULL) >> 3;
+  uint8_t *buf = static_cast<uint8_t *>(ob_malloc(byte_len, lib::ObMemAttr("VIBMergedBits")));
+  if (OB_ISNULL(buf)) {
+    return;
+  }
+  MEMSET(buf, 0, byte_len);
+  roaring::api::roaring64_iterator_t *it = nullptr;
+  {
+    lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBMergedBits"));
+    it = roaring::api::roaring64_iterator_create(bm);
+  }
+  if (OB_ISNULL(it)) {
+    ob_free(buf);
+    return;
+  }
+  bool more = roaring::api::roaring64_iterator_has_value(it);
+  while (more) {
+    const uint64_t val = roaring::api::roaring64_iterator_value(it);
+    if (val >= min_v && (val - min_v) < span) {
+      const uint64_t off = val - min_v;
+      buf[off >> 3] |= static_cast<uint8_t>(1U << (off & 7U));
+    }
+    more = roaring::api::roaring64_iterator_advance(it);
+  }
+  {
+    lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBMergedBits"));
+    roaring::api::roaring64_iterator_free(it);
+  }
+  out_bits = buf;
+  out_base = min_v;
+  out_cap = span;
+}
+
+int ObPluginVectorIndexAdaptor::try_acquire_merged_filter_snapshot(
+    ObVectorQueryAdaptorResultContext *ctx,
+    SCN query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    bool &cache_hit)
+{
+  INIT_SUCC(ret);
+  cache_hit = false;
+  if (OB_ISNULL(ctx) || OB_ISNULL(incr_data_) || OB_ISNULL(snap_data_)
+      || !ctx->get_ls_leader()
+      || ctx->is_prefilter_valid()
+      || ATOMIC_LOAD(&snap_data_->rb_flag_)
+      || !inc_tablet_id_.is_valid()
+      || !vbitmap_tablet_id_.is_valid()
+      || !query_scn.is_valid_and_not_min()) {
+    return ret;
+  }
+  const uint64_t dml_seq_before = ATOMIC_LOAD(&incr_data_->delta_dml_seq_);
+  const uint64_t vbit_ver_before = ATOMIC_LOAD(&vbitmap_version_);
+  storage::ObTabletQuiescentState pair_state;
+  if (!storage::ObTabletQuiescentInspector::inspect_tablet_pair_for_read(
+          inc_tablet_id_, vbitmap_tablet_id_, query_scn, tx_desc, pair_state)) {
+    return ret;
+  }
+  ObMergedFilterSnapshot *pinned = nullptr;
+  {
+    TCRLockGuard rd_guard(merged_snap_rwlock_);
+    const uint64_t dml_seq_now = ATOMIC_LOAD(&incr_data_->delta_dml_seq_);
+    const uint64_t vbit_ver_now = ATOMIC_LOAD(&vbitmap_version_);
+    if (OB_NOT_NULL(merged_snap_)
+        && !ATOMIC_LOAD(&snap_data_->rb_flag_)
+        && dml_seq_now == dml_seq_before
+        && vbit_ver_now == vbit_ver_before
+        && merged_snap_->ls_id_ == static_cast<uint64_t>(pair_state.ls_id.id())
+        && merged_snap_->pair_tablet_sig_ == pair_state.tablet_sig
+        && merged_snap_->max_commit_scn_ == pair_state.max_commit_scn
+        && merged_snap_->delta_dml_seq_ == dml_seq_now
+        && merged_snap_->vbitmap_version_ == vbit_ver_now) {
+      merged_snap_->inc_ref();
+      pinned = merged_snap_;
+    }
+  }
+  if (OB_NOT_NULL(pinned)) {
+    if (OB_NOT_NULL(ctx->merged_snap_)) {
+      ctx->merged_snap_->dec_ref_and_release();
+    }
+    ctx->merged_snap_ = pinned;
+    ctx->set_status(PVQ_OK);
+    ctx->set_flag(PVQP_FIRST);
+    cache_hit = true;
+  }
+  return ret;
+}
+
+void ObPluginVectorIndexAdaptor::capture_merged_cache_pre_scan(
+    SCN query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    bool &eligible,
+    uint64_t &dml_seq_before,
+    uint64_t &vbit_ver_before,
+    uint64_t &pair_sig_before,
+    SCN &pair_max_scn_before,
+    uint64_t &ls_id_before) const
+{
+  eligible = false;
+  dml_seq_before = 0;
+  vbit_ver_before = 0;
+  pair_sig_before = 0;
+  pair_max_scn_before = SCN::min_scn();
+  ls_id_before = 0;
+  if (OB_ISNULL(incr_data_) || OB_ISNULL(snap_data_)
+      || ATOMIC_LOAD(&snap_data_->rb_flag_)
+      || !inc_tablet_id_.is_valid()
+      || !vbitmap_tablet_id_.is_valid()
+      || !query_scn.is_valid_and_not_min()) {
+    return;
+  }
+  dml_seq_before = ATOMIC_LOAD(&incr_data_->delta_dml_seq_);
+  vbit_ver_before = ATOMIC_LOAD(&vbitmap_version_);
+  storage::ObTabletQuiescentState pair_state;
+  if (storage::ObTabletQuiescentInspector::inspect_tablet_pair_for_read(
+          inc_tablet_id_, vbitmap_tablet_id_, query_scn, tx_desc, pair_state)
+      && ATOMIC_LOAD(&incr_data_->delta_dml_seq_) == dml_seq_before
+      && ATOMIC_LOAD(&vbitmap_version_) == vbit_ver_before) {
+    pair_sig_before = pair_state.tablet_sig;
+    pair_max_scn_before = pair_state.max_commit_scn;
+    ls_id_before = static_cast<uint64_t>(pair_state.ls_id.id());
+    eligible = true;
+  }
+}
+
+void ObPluginVectorIndexAdaptor::try_populate_merged_filter_snapshot(
+    ObVectorQueryAdaptorResultContext *ctx,
+    SCN query_scn,
+    const transaction::ObTxDesc *tx_desc,
+    uint64_t dml_seq_before,
+    uint64_t vbit_ver_before,
+    uint64_t pair_sig_before,
+    SCN pair_max_scn_before,
+    uint64_t ls_id_before)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(ctx) || OB_ISNULL(ctx->bitmaps_)
+      || OB_ISNULL(ctx->bitmaps_->insert_bitmap_)
+      || OB_ISNULL(ctx->bitmaps_->delete_bitmap_)
+      || OB_ISNULL(incr_data_) || OB_ISNULL(snap_data_)
+      || !ctx->get_ls_leader()
+      || ctx->is_prefilter_valid()
+      || PVQ_OK != ctx->get_status()
+      || PVQP_FIRST != ctx->get_flag()
+      || ATOMIC_LOAD(&snap_data_->rb_flag_)
+      || !inc_tablet_id_.is_valid()
+      || !vbitmap_tablet_id_.is_valid()
+      || !query_scn.is_valid_and_not_min()) {
+    return;
+  }
+  if (ATOMIC_LOAD(&incr_data_->delta_dml_seq_) != dml_seq_before
+      || ATOMIC_LOAD(&vbitmap_version_) != vbit_ver_before) {
+    return;
+  }
+  storage::ObTabletQuiescentState after_state;
+  if (!storage::ObTabletQuiescentInspector::inspect_tablet_pair_for_read(
+          inc_tablet_id_, vbitmap_tablet_id_, query_scn, tx_desc, after_state)
+      || static_cast<uint64_t>(after_state.ls_id.id()) != ls_id_before
+      || after_state.tablet_sig != pair_sig_before
+      || after_state.max_commit_scn != pair_max_scn_before) {
+    return;
+  }
+  if (ATOMIC_LOAD(&incr_data_->delta_dml_seq_) != dml_seq_before
+      || ATOMIC_LOAD(&vbitmap_version_) != vbit_ver_before) {
+    return;
+  }
+  // Avoid redundant snapshot build / W-lock stampede if already populated for this exact state.
+  {
+    TCRLockGuard rd_guard(merged_snap_rwlock_);
+    if (OB_NOT_NULL(merged_snap_)
+        && merged_snap_->ls_id_ == ls_id_before
+        && merged_snap_->pair_tablet_sig_ == pair_sig_before
+        && merged_snap_->max_commit_scn_ == pair_max_scn_before
+        && merged_snap_->delta_dml_seq_ == dml_seq_before
+        && merged_snap_->vbitmap_version_ == vbit_ver_before) {
+      return;
+    }
+  }
+
+  // Build merged immutable bitmaps lock-free (matching merge_and_generate_bitmap semantics exactly).
+  // Must use "VIB"-prefixed label so ob_rb_memory_mgr routes roaring_malloc/free to ob_malloc/ob_free.
+  lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBMergedSnap"));
+  roaring::api::roaring64_bitmap_t *ins_bm = nullptr;
+  roaring::api::roaring64_bitmap_t *del_bm = nullptr;
+  CROARING_TRY_CATCH(ins_bm = roaring::api::roaring64_bitmap_copy(ctx->bitmaps_->insert_bitmap_));
+  if (OB_SUCC(ret)) {
+    CROARING_TRY_CATCH(del_bm = roaring::api::roaring64_bitmap_copy(ctx->bitmaps_->delete_bitmap_));
+  }
+  if (OB_SUCC(ret) && OB_NOT_NULL(ins_bm) && OB_NOT_NULL(del_bm)) {
+    if (!ctx->bitmap_view_ready_ && is_mem_data_init_atomic(VIRT_BITMAP)
+        && OB_NOT_NULL(vbitmap_data_) && OB_NOT_NULL(vbitmap_data_->bitmap_)) {
+      TCRLockGuard rd_bitmap_lock_guard(vbitmap_data_->bitmap_rwlock_);
+      CROARING_TRY_CATCH(roaring::api::roaring64_bitmap_or_inplace(ins_bm, vbitmap_data_->bitmap_->insert_bitmap_));
+      if (OB_SUCC(ret)) {
+        CROARING_TRY_CATCH(roaring::api::roaring64_bitmap_or_inplace(del_bm, vbitmap_data_->bitmap_->delete_bitmap_));
+      }
+    }
+    if (OB_SUCC(ret)) {
+      CROARING_TRY_CATCH(roaring::api::roaring64_bitmap_andnot_inplace(ins_bm, del_bm));
+    }
+  }
+
+  ObMergedFilterSnapshot *snap = nullptr;
+  if (OB_SUCC(ret) && OB_NOT_NULL(ins_bm) && OB_NOT_NULL(del_bm)) {
+    void *mem = ob_malloc(sizeof(ObMergedFilterSnapshot), lib::ObMemAttr("VIBMergedSnap"));
+    if (OB_NOT_NULL(mem)) {
+      snap = new (mem) ObMergedFilterSnapshot();
+      snap->ls_id_ = ls_id_before;
+      snap->max_commit_scn_ = pair_max_scn_before;
+      snap->pair_tablet_sig_ = pair_sig_before;
+      snap->delta_dml_seq_ = dml_seq_before;
+      snap->vbitmap_version_ = vbit_ver_before;
+      snap->insert_bitmap_ = ins_bm;
+      snap->delete_bitmap_ = del_bm;
+      snap->insert_cardinality_ = roaring::api::roaring64_bitmap_get_cardinality(ins_bm);
+      snap->delete_cardinality_ = roaring::api::roaring64_bitmap_get_cardinality(del_bm);
+      ins_bm = nullptr;
+      del_bm = nullptr;
+      try_build_flat_bitset(snap->insert_bitmap_, snap->insert_cardinality_,
+                            snap->ins_flat_bits_, snap->ins_flat_base_, snap->ins_flat_cap_);
+      try_build_flat_bitset(snap->delete_bitmap_, snap->delete_cardinality_,
+                            snap->del_flat_bits_, snap->del_flat_base_, snap->del_flat_cap_);
+    }
+  }
+  if (OB_NOT_NULL(ins_bm)) {
+    roaring::api::roaring64_bitmap_free(ins_bm);
+  }
+  if (OB_NOT_NULL(del_bm)) {
+    roaring::api::roaring64_bitmap_free(del_bm);
+  }
+  if (OB_ISNULL(snap)) {
+    return;
+  }
+
+  ObMergedFilterSnapshot *old_snap = nullptr;
+  {
+    TCWLockGuard wr_guard(merged_snap_rwlock_);
+    const bool already_cached =
+        OB_NOT_NULL(merged_snap_)
+        && merged_snap_->ls_id_ == ls_id_before
+        && merged_snap_->pair_tablet_sig_ == pair_sig_before
+        && merged_snap_->max_commit_scn_ == pair_max_scn_before
+        && merged_snap_->delta_dml_seq_ == dml_seq_before
+        && merged_snap_->vbitmap_version_ == vbit_ver_before;
+    if (!already_cached
+        && !ATOMIC_LOAD(&snap_data_->rb_flag_)
+        && ATOMIC_LOAD(&incr_data_->delta_dml_seq_) == dml_seq_before
+        && ATOMIC_LOAD(&vbitmap_version_) == vbit_ver_before) {
+      old_snap = merged_snap_;
+      merged_snap_ = snap;
+      snap = nullptr;
+    }
+  }
+  if (OB_NOT_NULL(old_snap)) {
+    old_snap->dec_ref_and_release();
+  }
+  if (OB_NOT_NULL(snap)) {
+    snap->dec_ref_and_release();
   }
 }
 
@@ -2089,6 +2409,7 @@ int ObPluginVectorIndexAdaptor::build_hnswsq_index(ObVectorIndexParam *param)
       }
       if (OB_SUCC(ret)) {
         snap_data_->set_inited();
+        bump_vbitmap_version();
         snap_data_->has_build_sq_ = true;
         free_hnswsq_array_data(snap_data_, get_allocator());
       }
@@ -2132,6 +2453,9 @@ int ObPluginVectorIndexAdaptor::check_if_need_optimize(ObVectorQueryAdaptorResul
       if (OB_NOT_NULL(ctx->bitmaps_->insert_bitmap_)) {
         insert_count = roaring64_bitmap_get_cardinality(ctx->bitmaps_->insert_bitmap_);
       }
+    } else if (OB_NOT_NULL(ctx) && OB_NOT_NULL(ctx->merged_snap_)) {
+      delete_count = static_cast<int64_t>(ctx->merged_snap_->delete_cardinality_);
+      insert_count = static_cast<int64_t>(ctx->merged_snap_->insert_cardinality_);
     }
     if (snap_count + incr_count + insert_count == 0) {
     } else if (static_cast<double_t>(delete_count + insert_count + bitmap_count) / static_cast<double_t>(snap_count + incr_count + insert_count) > VEC_INDEX_OPTIMIZE_RATIO) {
@@ -2302,6 +2626,7 @@ int ObPluginVectorIndexAdaptor::check_snap_hnswsq_index()
       }
       if (OB_SUCC(ret)) {
         snap_data_->set_inited();
+        bump_vbitmap_version();
       }
       if (OB_FAIL(ret)) {
         free_memdata_resource(VIRT_SNAP, snap_data_, get_allocator());
@@ -2913,6 +3238,7 @@ int ObPluginVectorIndexAdaptor::write_into_index_mem(int64_t dim, SCN read_scn,
 #endif
 
     vbitmap_data_->scn_ = read_scn;
+    bump_vbitmap_version();
     LOG_TRACE("write into index mem.", K(ret), K(i_vids.count()), K(d_vids.count()), K(read_scn));
   }
 
@@ -3212,6 +3538,7 @@ int ObPluginVectorIndexAdaptor::complete_index_mem_data_incremental(ObVectorQuer
           CROARING_TRY_CATCH(roaring::api::roaring64_bitmap_or_inplace(vbitmap_data_->bitmap_->delete_bitmap_, ctx->bitmaps_->delete_bitmap_));
           if (OB_SUCC(ret)) {
             vbitmap_data_->scn_ = last_row_scn;
+            bump_vbitmap_version();
           }
         }
       }
@@ -3277,6 +3604,7 @@ int ObPluginVectorIndexAdaptor::update_incr_bitmap(const int64_t *vids, int64_t 
       CROARING_TRY_CATCH(roaring::api::roaring64_bitmap_add(
           incr_data_->bitmap_->insert_bitmap_, static_cast<uint64_t>(vids[i])));
     }
+    bump_vbitmap_version();
   }
   return ret;
 }
@@ -3471,8 +3799,10 @@ int ObPluginVectorIndexAdaptor::renew_snapdata_in_lock()
   } else {
     ObVectorIndexAlgorithmType index_type = get_snap_index_type();
     free_memdata_resource(VIRT_SNAP, snap_data_, allocator_);
+    bump_vbitmap_version();
     if (OB_FAIL(try_init_snap_data(index_type))) {
     }
+    bump_vbitmap_version();
   }
   return ret;
 }
@@ -3489,6 +3819,25 @@ int ObPluginVectorIndexAdaptor::merge_and_generate_bitmap(ObVectorQueryAdaptorRe
   } else if (ctx->is_prefilter_valid()) {
     iFilter = *(ctx->pre_filter_);
     dFilter = iFilter;
+  } else if (OB_NOT_NULL(ctx->merged_snap_)) {
+    // Zero-copy immutable merged view (no roaring64 copy, no or_inplace, no andnot_inplace).
+    const ObMergedFilterSnapshot *snap = ctx->merged_snap_;
+    if (0 == snap->insert_cardinality_) {
+      iFilter.set_borrowed_flat_bitset(nullptr, 0, 0, 0);
+    } else if (OB_NOT_NULL(snap->ins_flat_bits_)) {
+      iFilter.set_borrowed_flat_bitset(snap->ins_flat_bits_, snap->ins_flat_base_,
+                                       snap->ins_flat_cap_, snap->insert_cardinality_);
+    } else {
+      iFilter.set_roaring_bitmap(snap->insert_bitmap_);
+    }
+    if (0 == snap->delete_cardinality_) {
+      dFilter.set_borrowed_flat_bitset(nullptr, 0, 0, 0);
+    } else if (OB_NOT_NULL(snap->del_flat_bits_)) {
+      dFilter.set_borrowed_flat_bitset(snap->del_flat_bits_, snap->del_flat_base_,
+                                       snap->del_flat_cap_, snap->delete_cardinality_);
+    } else {
+      dFilter.set_roaring_bitmap(snap->delete_bitmap_);
+    }
   } else if (ctx->bitmap_view_ready_ || !is_mem_data_init_atomic(VIRT_BITMAP)) {
     lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIBitmapADPP"));
     ibitmap = ctx->bitmaps_->insert_bitmap_;
@@ -3583,8 +3932,12 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(float *vector,
   } else {
     TCRLockGuard lock_guard(mem_data->mem_data_rwlock_);
     void *index = is_snap ? get_snap_index() : get_incr_index();
+    int64_t index_cnt = 0;
     if (OB_ISNULL(index)) {
       // its normal, there maybe have no snap index
+      distance = nullptr;
+    } else if (OB_FAIL(obvectorutil::get_index_number(index, index_cnt))) {
+    } else if (0 == index_cnt) {
       distance = nullptr;
     } else if (is_sparse_vector_index_type()) {
       ObArenaAllocator tmp_allocator("VectorAdaptor", OB_MALLOC_NORMAL_BLOCK_SIZE);
@@ -3658,18 +4011,20 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
   uint32_t *sparse_lens = nullptr;
   uint32_t *sparse_dims = nullptr;
   float *sparse_vals = nullptr;
-  ObArenaAllocator tmp_allocator("VectorAdaptor", OB_MALLOC_NORMAL_BLOCK_SIZE);
+  alignas(ObArenaAllocator) char sparse_alloc_buf[sizeof(ObArenaAllocator)];
+  ObArenaAllocator *sparse_alloc = nullptr;
 
   if (is_sparse_vector_index_type()) {
     ObString vector_str = query_cond->query_vector_;
     if (vector_str.empty()) {
       ret = OB_ERR_UNEXPECTED;
     } else {
+      sparse_alloc = new (sparse_alloc_buf) ObArenaAllocator("VIdxSpParse", OB_MALLOC_NORMAL_BLOCK_SIZE);
       char *data = const_cast<char*>(vector_str.ptr());
       int num = 1;
       uint32_t sparse_byte_lens[1];
       sparse_byte_lens[0] = vector_str.length();
-      if (OB_FAIL(parse_sparse_vector(data, num, sparse_byte_lens, &tmp_allocator,
+      if (OB_FAIL(parse_sparse_vector(data, num, sparse_byte_lens, sparse_alloc,
                                      &sparse_lens, &sparse_dims, &sparse_vals))) {
       }
     }
@@ -3722,32 +4077,17 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       // valid_ratio = (6.0f - 7.0f * valid_ratio) / 9.0f;
     }
   }
-  bool is_incr_search_with_iter_ctx = query_cond->is_post_with_filter_;
-  bool is_snap_search_with_iter_ctx = query_cond->is_post_with_filter_;
-  if (OB_SUCC(ret) && (is_incr_search_with_iter_ctx || is_snap_search_with_iter_ctx)) {
-    int64_t incr_cnt = 0;
-    int64_t snap_cnt = 0;
-    if (OB_NOT_NULL(incr_data_)) {
-      TCRLockGuard lock_guard(incr_data_->mem_data_rwlock_);
-      if (OB_NOT_NULL(get_incr_index()) && OB_FAIL(obvectorutil::get_index_number(get_incr_index(), incr_cnt))) {
-      }
-    }
-    if (OB_SUCC(ret) && OB_NOT_NULL(snap_data_)) {
-      TCRLockGuard lock_guard(snap_data_->mem_data_rwlock_);
-      if (OB_NOT_NULL(get_snap_index()) && OB_FAIL(obvectorutil::get_index_number(get_snap_index(), snap_cnt))) {
-      }
-    }
-    if (OB_SUCC(ret)) {
-      is_incr_search_with_iter_ctx = is_incr_search_with_iter_ctx && (incr_cnt > 0);
-      is_snap_search_with_iter_ctx = is_snap_search_with_iter_ctx && (snap_cnt > 0);
-    }
-  }
+  const bool want_iter_ctx = query_cond->is_post_with_filter_;
   ifilter.is_snap_ = false;
   dfilter.is_snap_ = false;
-  if (OB_SUCC(ret)) {
+  if (OB_SUCC(ret) && OB_NOT_NULL(incr_data_) && is_mem_data_init_atomic(VIRT_INC)) {
     lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIndexVsagADP"));
     TCRLockGuard lock_guard(incr_data_->mem_data_rwlock_);
-    if (is_sparse_vector_index_type() && is_mem_data_init_atomic(VIRT_INC) &&
+    int64_t incr_cnt = 0;
+    if (OB_ISNULL(get_incr_index()) || OB_FAIL(obvectorutil::get_index_number(get_incr_index(), incr_cnt))) {
+    } else if (0 == incr_cnt) {
+      // Empty incremental graph: skip VSAG knn_search completely.
+    } else if (is_sparse_vector_index_type() &&
       OB_FAIL(obvectorutil::knn_search(get_incr_index(),
                                          sparse_lens[0],
                                          sparse_dims,
@@ -3765,7 +4105,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
                                          valid_ratio,
                                          &ctx->search_allocator_,
                                          query_cond->extra_column_count_ > 0))) {
-    } else if (!is_sparse_vector_index_type() && !is_incr_search_with_iter_ctx && is_mem_data_init_atomic(VIRT_INC)) {
+    } else if (!is_sparse_vector_index_type() && !want_iter_ctx) {
       if (OB_FAIL(obvectorutil::knn_search(get_incr_index(),
                                          query_vector,
                                          dim,
@@ -3803,7 +4143,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
           delta_res_cnt = tmp_cnt;
         }
       }
-    } else if (is_incr_search_with_iter_ctx && is_mem_data_init_atomic(VIRT_INC)) {
+    } else if (!is_sparse_vector_index_type() && want_iter_ctx) {
       if (OB_FAIL(obvectorutil::knn_search(get_incr_index(),
                                            query_vector,
                                            dim,
@@ -3849,13 +4189,17 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
     if (OB_FAIL(delta_extra_info_ptr.init(ctx->tmp_allocator_, delta_extra_info_buf_ptr, extra_info_actual_size, delta_res_cnt))) {
     }
   }
-  if (OB_SUCC(ret)) {
+  if (OB_SUCC(ret) && OB_NOT_NULL(snap_data_) && is_mem_data_init_atomic(VIRT_SNAP)) {
     lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIndexVsagADP"));
     TCRLockGuard lock_guard(snap_data_->mem_data_rwlock_);
+    int64_t snap_cnt = 0;
     ifilter.is_snap_ = true;
     dfilter.is_snap_ = true;
     bool is_pre_filter = ctx->is_prefilter_valid();
-    if (is_sparse_vector_index_type() && is_mem_data_init_atomic(VIRT_SNAP) &&
+    if (OB_ISNULL(get_snap_index()) || OB_FAIL(obvectorutil::get_index_number(get_snap_index(), snap_cnt))) {
+    } else if (0 == snap_cnt) {
+      // Empty snapshot graph: skip VSAG knn_search completely.
+    } else if (is_sparse_vector_index_type() &&
       OB_FAIL(obvectorutil::knn_search(get_snap_index(),
                                          sparse_lens[0],
                                          sparse_dims,
@@ -3873,7 +4217,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
                                          valid_ratio,
                                          &ctx->search_allocator_,
                                          query_cond->extra_column_count_ > 0))) {
-    } else if (!is_sparse_vector_index_type() && !is_snap_search_with_iter_ctx && is_mem_data_init_atomic(VIRT_SNAP)) {
+    } else if (!is_sparse_vector_index_type() && !want_iter_ctx) {
       if (OB_FAIL(obvectorutil::knn_search(get_snap_index(),
                                          query_vector,
                                          dim,
@@ -3911,7 +4255,7 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
           snap_res_cnt = tmp_cnt;
         }
       }
-    } else if (is_snap_search_with_iter_ctx && is_mem_data_init_atomic(VIRT_SNAP)) {
+    } else if (!is_sparse_vector_index_type() && want_iter_ctx) {
       if (OB_FAIL(obvectorutil::knn_search(get_snap_index(),
                                          query_vector,
                                          dim,
@@ -4029,6 +4373,10 @@ int ObPluginVectorIndexAdaptor::vsag_query_vids(ObVectorQueryAdaptorResultContex
       delta_distances = nullptr;
     }
   }
+  if (OB_NOT_NULL(sparse_alloc)) {
+    sparse_alloc->~ObArenaAllocator();
+    sparse_alloc = nullptr;
+  }
   // ibitmap = nullptr;
   // dbitmap = nullptr;
 
@@ -4064,7 +4412,7 @@ int ObPluginVectorIndexAdaptor::query_next_result(ObVectorQueryAdaptorResultCont
   } else {
     ObHnswBitmapFilter ifilter{};
     ObHnswBitmapFilter dfilter{};
-    if (OB_NOT_NULL(ctx->bitmaps_)) {
+    if (OB_NOT_NULL(ctx->bitmaps_) || OB_NOT_NULL(ctx->merged_snap_)) {
       if (OB_FAIL(merge_and_generate_bitmap(ctx, ifilter, dfilter))) {
       }
     }
@@ -4599,6 +4947,8 @@ int ObPluginVectorIndexAdaptor::merge_parital_index_adapter(ObPluginVectorIndexA
       } else if (partial_idx_adpt->get_data_table_id() != OB_INVALID_ID
                  && OB_FAIL(set_table_id(VIRT_DATA, partial_idx_adpt->get_data_table_id()))) {
       } else if (OB_FAIL(merge_mem_data_(VIRT_BITMAP, partial_idx_adpt, partial_idx_adpt->vbitmap_data_, vbitmap_data_))){
+      } else {
+        bump_vbitmap_version();
       }
     }
 
@@ -4855,11 +5205,14 @@ bool ObHnswBitmapFilter::test(int64_t id)
   int ret = OB_SUCCESS;
   bool bret = false;
   if (type_ == FilterType::ROARING_BITMAP) {
-    bret = roaring::api::roaring64_bitmap_contains(roaring_bitmap_, id);
+    bret = OB_NOT_NULL(roaring_bitmap_) && roaring::api::roaring64_bitmap_contains(roaring_bitmap_, id);
   } else if (type_ == FilterType::BYTE_ARRAY) {
-    if (id >= base_ && id - base_ < capacity_) {
-      int64_t real_idx = id - base_;
-      bret = ((bitmap_[real_idx >> 3] & (0x1 << (real_idx & 0x7))));
+    if (OB_NOT_NULL(bitmap_) && id >= 0) {
+      const uint64_t uid = static_cast<uint64_t>(id);
+      if (uid >= base_ && (uid - base_) < capacity_) {
+        const uint64_t real_idx = uid - base_;
+        bret = ((bitmap_[real_idx >> 3] & (0x1U << (real_idx & 0x7U))) != 0);
+      }
     }
   } else if (type_ == FilterType::SIMPLE_RANGE) {
     if (OB_NOT_NULL(adaptor_)) {

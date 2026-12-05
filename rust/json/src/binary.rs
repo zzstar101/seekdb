@@ -159,12 +159,12 @@ impl std::error::Error for BinaryError {}
 pub type BinaryResult<T> = std::result::Result<T, BinaryError>;
 
 #[derive(Clone, Copy, Debug)]
-struct ContainerMeta {
-    kind: JsonType,
-    count: u64,
-    entry_type: u8,
-    key_entries: usize,
-    value_entries: usize,
+pub(crate) struct ContainerMeta {
+    pub(crate) kind: JsonType,
+    pub(crate) count: u64,
+    pub(crate) entry_type: u8,
+    pub(crate) key_entries: usize,
+    pub(crate) value_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -339,6 +339,18 @@ impl<'a> BinaryValue<'a> {
 
     pub fn is_empty(&self) -> BinaryResult<bool> {
         Ok(self.len()? == 0)
+    }
+
+    pub(crate) fn container_meta(&self) -> BinaryResult<Option<ContainerMeta>> {
+        self.container()
+    }
+
+    pub(crate) fn value_in_container(
+        &self,
+        container: ContainerMeta,
+        index: u64,
+    ) -> BinaryResult<BinaryValue<'a>> {
+        self.value_in(container, index)
     }
 
     pub fn value(&self, index: u64) -> BinaryResult<BinaryValue<'a>> {

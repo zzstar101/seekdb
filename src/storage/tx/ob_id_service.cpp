@@ -298,6 +298,30 @@ int ObIDService::get_number(const int64_t range, const int64_t base_id, int64_t 
 	return ret;
 }
 
+bool ObIDService::try_get_read_only_number(const int64_t base_id, int64_t &read_id) const
+{
+  // Load last_id_ first, then re-verify limited_id_ and tmp_last_id_ with
+  // seq_cst ordering so we observe a valid persisted preallocated window.
+  const int64_t last_id = __atomic_load_n(&last_id_, __ATOMIC_SEQ_CST);
+  const int64_t limited_id = __atomic_load_n(&limited_id_, __ATOMIC_SEQ_CST);
+  const int64_t tmp_last_id = __atomic_load_n(&tmp_last_id_, __ATOMIC_SEQ_CST);
+  constexpr int64_t MAX_RO_STALENESS_NS = 1 * 1000 * 1000L; // 1ms
+  const int64_t prealloc_margin = pre_allocated_range_ * 2 / 3;
+  if (last_id > 1
+      && last_id < limited_id
+      && 0 == tmp_last_id
+      && (limited_id - last_id) >= prealloc_margin
+      && (base_id - last_id) <= MAX_RO_STALENESS_NS) {
+    // get_number() allocates via pre-increment FAA, so last_id_ is the next
+    // UNALLOCATED ID. Returning (last_id - 1) guarantees every future commit
+    // receives commit_version >= last_id > read_id, preserving strict
+    // REPEATABLE READ isolation while avoiding atomic RMW contention on last_id_.
+    read_id = last_id - 1;
+    return true;
+  }
+  return false;
+}
+
 int ObIDService::prepare_next_number(const int64_t base_id)
 {
   int ret = OB_SUCCESS;

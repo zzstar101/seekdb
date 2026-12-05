@@ -61,6 +61,7 @@ int ObDASLookupIter::inner_reuse()
   lookup_rowkey_cnt_ = 0;
   index_end_ = false;
   state_ = LookupState::INDEX_SCAN;
+  vec_fused_checked_ = false;
   return ret;
 }
 
@@ -73,6 +74,8 @@ int ObDASLookupIter::inner_release()
   }
   index_table_iter_ = nullptr;
   data_table_iter_ = nullptr;
+  vec_fused_hnsw_iter_ = nullptr;
+  vec_fused_checked_ = false;
   rowkey_exprs_.reset();
   return ret;
 }
@@ -101,6 +104,18 @@ int ObDASLookupIter::inner_get_next_row()
   do {
     switch (state_) {
       case INDEX_SCAN: {
+        if (OB_UNLIKELY(nullptr != vec_fused_hnsw_iter_ && !vec_fused_checked_)) {
+          vec_fused_checked_ = true;
+          if (OB_FAIL(hnsw_iter_ensure_fused_result_ready(*vec_fused_hnsw_iter_, false))) {
+            if (OB_ITER_END == ret) {
+              state_ = FINISHED;
+            }
+            break;
+          } else if (hnsw_iter_has_fused_data_rows(*vec_fused_hnsw_iter_)) {
+            state_ = FUSED_OUTPUT;
+            break;
+          }
+        }
         reset_lookup_state();
         while (OB_SUCC(ret) && !index_end_ && lookup_rowkey_cnt_ < default_row_batch_cnt) {
           index_table_iter_->clear_evaluated_flag();
@@ -127,7 +142,11 @@ int ObDASLookupIter::inner_get_next_row()
       }
 
       case DO_LOOKUP: {
-        if (OB_FAIL(do_index_lookup())) {
+        bool vid_cache_hit = false;
+        if (OB_FAIL(try_vid_cache_lookup(vid_cache_hit))) {
+        } else if (vid_cache_hit) {
+          state_ = VID_CACHE_OUTPUT;
+        } else if (OB_FAIL(do_index_lookup())) {
         } else {
           state_ = OUTPUT_ROWS;
         }
@@ -144,6 +163,39 @@ int ObDASLookupIter::inner_get_next_row()
               state_ = INDEX_SCAN;
             }
           } else {
+          }
+        } else {
+          got_next_row = true;
+          ++lookup_row_cnt_;
+        }
+        break;
+      }
+
+      case VID_CACHE_OUTPUT: {
+        if (OB_NOT_NULL(lookup_rtdef_) && OB_NOT_NULL(lookup_rtdef_->p_pd_expr_op_)) {
+          lookup_rtdef_->p_pd_expr_op_->clear_evaluated_flag();
+        }
+        if (OB_FAIL(get_next_vid_cache_row())) {
+          if (OB_LIKELY(OB_ITER_END == ret)) {
+            ret = OB_SUCCESS;
+            state_ = INDEX_SCAN;
+          }
+        } else {
+          got_next_row = true;
+          ++lookup_row_cnt_;
+        }
+        break;
+      }
+
+      case FUSED_OUTPUT: {
+        if (OB_NOT_NULL(lookup_rtdef_) && OB_NOT_NULL(lookup_rtdef_->p_pd_expr_op_)) {
+          lookup_rtdef_->p_pd_expr_op_->clear_evaluated_flag();
+        } else {
+          data_table_iter_->clear_evaluated_flag();
+        }
+        if (OB_FAIL(hnsw_iter_get_next_fused_row(*vec_fused_hnsw_iter_))) {
+          if (OB_LIKELY(OB_ITER_END == ret)) {
+            state_ = FINISHED;
           }
         } else {
           got_next_row = true;
@@ -176,6 +228,18 @@ int ObDASLookupIter::inner_get_next_rows(int64_t &count, int64_t capacity)
   do {
     switch (state_) {
       case INDEX_SCAN: {
+        if (OB_UNLIKELY(nullptr != vec_fused_hnsw_iter_ && !vec_fused_checked_)) {
+          vec_fused_checked_ = true;
+          if (OB_FAIL(hnsw_iter_ensure_fused_result_ready(*vec_fused_hnsw_iter_, true))) {
+            if (OB_ITER_END == ret) {
+              state_ = FINISHED;
+            }
+            break;
+          } else if (hnsw_iter_has_fused_data_rows(*vec_fused_hnsw_iter_)) {
+            state_ = FUSED_OUTPUT;
+            break;
+          }
+        }
         reset_lookup_state();
         int64_t storage_count = 0;
         int64_t index_capacity = 0;
@@ -211,7 +275,11 @@ int ObDASLookupIter::inner_get_next_rows(int64_t &count, int64_t capacity)
       }
 
       case DO_LOOKUP: {
-        if (OB_FAIL(do_index_lookup())) {
+        bool vid_cache_hit = false;
+        if (OB_FAIL(try_vid_cache_lookup(vid_cache_hit))) {
+        } else if (vid_cache_hit) {
+          state_ = VID_CACHE_OUTPUT;
+        } else if (OB_FAIL(do_index_lookup())) {
         } else {
           state_ = OUTPUT_ROWS;
         }
@@ -234,6 +302,51 @@ int ObDASLookupIter::inner_get_next_rows(int64_t &count, int64_t capacity)
               }
             }
           } else {
+          }
+        } else {
+          lookup_row_cnt_ += count;
+          get_next_rows = true;
+        }
+        break;
+      }
+
+      case VID_CACHE_OUTPUT: {
+        count = 0;
+        if (OB_NOT_NULL(lookup_rtdef_) && OB_NOT_NULL(lookup_rtdef_->p_pd_expr_op_)) {
+          lookup_rtdef_->p_pd_expr_op_->clear_evaluated_flag();
+        }
+        if (OB_FAIL(get_next_vid_cache_rows(count, capacity))) {
+          if (OB_LIKELY(OB_ITER_END == ret)) {
+            ret = OB_SUCCESS;
+            if (count > 0) {
+              lookup_row_cnt_ += count;
+              get_next_rows = true;
+            } else {
+              state_ = INDEX_SCAN;
+            }
+          }
+        } else {
+          lookup_row_cnt_ += count;
+          get_next_rows = true;
+        }
+        break;
+      }
+
+      case FUSED_OUTPUT: {
+        count = 0;
+        if (OB_NOT_NULL(lookup_rtdef_) && OB_NOT_NULL(lookup_rtdef_->p_pd_expr_op_)) {
+          lookup_rtdef_->p_pd_expr_op_->clear_evaluated_flag();
+        } else {
+          data_table_iter_->clear_evaluated_flag();
+        }
+        if (OB_FAIL(hnsw_iter_get_next_fused_rows(*vec_fused_hnsw_iter_, count, capacity))) {
+          if (OB_LIKELY(OB_ITER_END == ret)) {
+            state_ = FINISHED;
+            if (count > 0) {
+              ret = OB_SUCCESS;
+              lookup_row_cnt_ += count;
+              get_next_rows = true;
+            }
           }
         } else {
           lookup_row_cnt_ += count;

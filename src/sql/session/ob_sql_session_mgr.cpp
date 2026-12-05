@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ob_sql_session_mgr.h"
+#include "lib/thread_local/ob_tsi_utils.h"
 #include "rpc/ob_sql_request_operator.h"
 #include "data_plane/transaction/ob_tx_desc_access.h"
 #include "query/session/ob_deadlock_session.h"
@@ -35,10 +36,15 @@ using namespace oceanbase::observer;
 namespace
 {
 
-constexpr size_t MAX_POOLED_USER_SESSIONS = 64;
+constexpr size_t SESSION_POOL_SHARDS = 16;
+constexpr size_t MAX_POOLED_PER_SHARD = 8; // 128 max total pooled user sessions
 std::atomic<bool> g_sql_session_pool_enabled{true};
-std::mutex g_sql_session_pool_mu;
-std::vector<ObSQLSessionInfo *> g_user_hot_session_pool;
+struct alignas(64) SessionPoolShard
+{
+  std::mutex mu_;
+  std::vector<ObSQLSessionInfo *> pool_;
+};
+SessionPoolShard g_user_hot_session_shards[SESSION_POOL_SHARDS];
 thread_local bool tl_alloc_for_mp_connect = false;
 
 struct MpConnectAllocGuard
@@ -57,9 +63,13 @@ struct MpConnectAllocGuard
 void drain_sql_session_pool()
 {
   std::vector<ObSQLSessionInfo *> user_to_delete;
-  {
-    std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
-    user_to_delete.swap(g_user_hot_session_pool);
+  for (size_t i = 0; i < SESSION_POOL_SHARDS; ++i) {
+    std::vector<ObSQLSessionInfo *> shard_batch;
+    {
+      std::lock_guard<std::mutex> lock(g_user_hot_session_shards[i].mu_);
+      shard_batch.swap(g_user_hot_session_shards[i].pool_);
+    }
+    user_to_delete.insert(user_to_delete.end(), shard_batch.begin(), shard_batch.end());
   }
   for (ObSQLSessionInfo *sess : user_to_delete) {
     delete sess;
@@ -197,6 +207,7 @@ bool GetMinActiveSnapshotVersionFunctor::operator()(
 ObSQLSessionMgr::ObSQLSessionMgr()
   : sessinfo_map_(),
     next_sessid_(1),
+    sessid_wrapped_(false),
     debug_sync_broadcaster_(nullptr),
     ps_cache_(nullptr),
     connect_resource_manager_(nullptr)
@@ -210,10 +221,14 @@ ObSQLSessionInfo *ObSQLSessionMgr::ValueAlloc::alloc_value()
   ObSQLSessionInfo *session = nullptr;
   const bool for_mp_connect = tl_alloc_for_mp_connect;
   if (for_mp_connect && g_sql_session_pool_enabled.load(std::memory_order_acquire)) {
-    std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
-    if (!g_user_hot_session_pool.empty()) {
-      session = g_user_hot_session_pool.back();
-      g_user_hot_session_pool.pop_back();
+    const size_t start = static_cast<size_t>(icpu_id()) & (SESSION_POOL_SHARDS - 1);
+    for (size_t probe = 0; probe < SESSION_POOL_SHARDS && nullptr == session; ++probe) {
+      SessionPoolShard &shard = g_user_hot_session_shards[(start + probe) & (SESSION_POOL_SHARDS - 1)];
+      std::lock_guard<std::mutex> lock(shard.mu_);
+      if (!shard.pool_.empty()) {
+        session = shard.pool_.back();
+        shard.pool_.pop_back();
+      }
     }
   }
   if (OB_NOT_NULL(session)) {
@@ -254,12 +269,19 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
         && !session->has_got_user_conn_res()
         && session->is_use_inner_allocator()) {
       session->destroy(true /*skip_sys_var*/);
-      if (OB_ISNULL(session->get_tx_desc()) && session->can_release_to_pool()) {
-        std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
-        if (g_sql_session_pool_enabled.load(std::memory_order_relaxed)
-            && g_user_hot_session_pool.size() < MAX_POOLED_USER_SESSIONS) {
-          g_user_hot_session_pool.push_back(session);
-          pooled = true;
+      if ((OB_ISNULL(session->get_tx_desc())
+           || (data_plane::tx_desc_is_clean(session->get_tx_desc())
+               && !session->is_in_transaction()))
+          && session->can_release_to_pool()) {
+        const size_t start = static_cast<size_t>(icpu_id()) & (SESSION_POOL_SHARDS - 1);
+        for (size_t probe = 0; probe < 4 && !pooled; ++probe) {
+          SessionPoolShard &shard = g_user_hot_session_shards[(start + probe) & (SESSION_POOL_SHARDS - 1)];
+          std::lock_guard<std::mutex> lock(shard.mu_);
+          if (g_sql_session_pool_enabled.load(std::memory_order_relaxed)
+              && shard.pool_.size() < MAX_POOLED_PER_SHARD) {
+            shard.pool_.push_back(session);
+            pooled = true;
+          }
         }
       }
     }
@@ -283,6 +305,7 @@ int ObSQLSessionMgr::init()
   // Start from 1 so first allocated sessid is 2, avoiding collision with
   // INNER_SQL_SESS_ID (== 1) which is reserved for non-managed inner sessions.
   next_sessid_ = 1;
+  sessid_wrapped_.store(false, std::memory_order_release);
   return ret;
 }
 
@@ -319,17 +342,27 @@ int ObSQLSessionMgr::create_sessid(uint32_t &sessid)
     // Take next candidate, skip 0 and INNER_SQL_SESS_ID (1)
     do {
       candidate = ATOMIC_AAF(&next_sessid_, 1);
+      if (OB_UNLIKELY(candidate <= 1)) {
+        sessid_wrapped_.store(true, std::memory_order_release);
+      }
     } while (OB_UNLIKELY(candidate <= 1));
 
-    // Probe sessinfo_map_ to check if sessid is already in use
-    int probe_ret = sessinfo_map_.contains_key(Key(candidate));
-    if (OB_ENTRY_NOT_EXIST == probe_ret) {
+    // Before the first 32-bit wrap (~4.29B connections), monotonic candidates
+    // are guaranteed unique without probing sessinfo_map_ on the sql-nio thread.
+    if (OB_LIKELY(!sessid_wrapped_.load(std::memory_order_acquire))) {
       sessid = candidate;
       found = true;
-    } else if (OB_HASH_EXIST == probe_ret) {
-      // sessid in use, try next
     } else {
-      ret = probe_ret;
+      // Probe sessinfo_map_ to check if sessid is already in use
+      int probe_ret = sessinfo_map_.contains_key(Key(candidate));
+      if (OB_ENTRY_NOT_EXIST == probe_ret) {
+        sessid = candidate;
+        found = true;
+      } else if (OB_HASH_EXIST == probe_ret) {
+        // sessid in use, try next
+      } else {
+        ret = probe_ret;
+      }
     }
   }
   return ret;

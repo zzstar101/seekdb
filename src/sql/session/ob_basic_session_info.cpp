@@ -430,17 +430,22 @@ void ObBasicSessionInfo::reset(bool skip_sys_var)
   set_valid(false);
 
   if (OB_NOT_NULL(tx_desc_)) {
-    const int runtime_ret = share::check_server_runtime_ready();
-    data_plane::ObITransactionService *txs =
-        data_plane::query_transaction_service();
-    if (OB_SUCCESS == runtime_ret && OB_NOT_NULL(txs)) {
-      txs->release_tx(*tx_desc_);
+    if (skip_sys_var && data_plane::tx_desc_try_reset_idle_for_pool(tx_desc_)) {
+      // Keep clean idle ObTxDesc warm across pooled user sessions;
+      // snapshot_version_ is reset and tx_id_ is invalid so MVCC GC is never pinned.
     } else {
-      LOG_WARN_RET(runtime_ret, "server runtime is unavailable, force release tx",
-                   KP(tx_desc_), "tx_id", data_plane::tx_desc_id(tx_desc_));
-      data_plane::force_release_tx_when_tenant_gone(*tx_desc_);
+      const int runtime_ret = share::check_server_runtime_ready();
+      data_plane::ObITransactionService *txs =
+          data_plane::query_transaction_service();
+      if (OB_SUCCESS == runtime_ret && OB_NOT_NULL(txs)) {
+        txs->release_tx(*tx_desc_);
+      } else {
+        LOG_WARN_RET(runtime_ret, "server runtime is unavailable, force release tx",
+                     KP(tx_desc_), "tx_id", data_plane::tx_desc_id(tx_desc_));
+        data_plane::force_release_tx_when_tenant_gone(*tx_desc_);
+      }
+      tx_desc_ = NULL;
     }
-    tx_desc_ = NULL;
   }
   cached_runtime_config_version_ = 0;
   is_deserialized_ = false;
@@ -1798,8 +1803,18 @@ int ObBasicSessionInfo::gen_configs_in_pc_str()
     // update configs
     if (OB_FAIL(ret)) {
     } else {
+      static thread_local CachedPcConfigStr tl_pc_config_str_cache;
       bool hit_cache = false;
-      {
+      if (tl_pc_config_str_cache.cluster_config_version_ == cluster_config_version
+          && tl_pc_config_str_cache.runtime_config_version_ == cached_runtime_config_version_
+          && !tl_pc_config_str_cache.config_str_.empty()
+          && static_cast<int64_t>(tl_pc_config_str_cache.config_str_.size()) <= MAX_CONFIG_STR_SIZE) {
+        inf_pc_configs_ = tl_pc_config_str_cache.inf_pc_configs_;
+        pos = static_cast<int64_t>(tl_pc_config_str_cache.config_str_.size());
+        MEMCPY(buf, tl_pc_config_str_cache.config_str_.data(), pos);
+        hit_cache = true;
+      }
+      if (!hit_cache) {
         std::lock_guard<std::mutex> lock(g_pc_config_str_cache_mu);
         if (g_pc_config_str_cache.cluster_config_version_ == cluster_config_version
             && g_pc_config_str_cache.runtime_config_version_ == cached_runtime_config_version_
@@ -1808,6 +1823,7 @@ int ObBasicSessionInfo::gen_configs_in_pc_str()
           inf_pc_configs_ = g_pc_config_str_cache.inf_pc_configs_;
           pos = static_cast<int64_t>(g_pc_config_str_cache.config_str_.size());
           MEMCPY(buf, g_pc_config_str_cache.config_str_.data(), pos);
+          tl_pc_config_str_cache = g_pc_config_str_cache;
           hit_cache = true;
         }
       }
@@ -1815,11 +1831,12 @@ int ObBasicSessionInfo::gen_configs_in_pc_str()
         if (OB_FAIL(inf_pc_configs_.load_influence_plan_config())) {
         } else if (OB_FAIL(inf_pc_configs_.serialize_configs(buf, MAX_CONFIG_STR_SIZE, pos))) {
         } else {
+          tl_pc_config_str_cache.cluster_config_version_ = cluster_config_version;
+          tl_pc_config_str_cache.runtime_config_version_ = cached_runtime_config_version_;
+          tl_pc_config_str_cache.inf_pc_configs_ = inf_pc_configs_;
+          tl_pc_config_str_cache.config_str_.assign(buf, static_cast<size_t>(pos));
           std::lock_guard<std::mutex> lock(g_pc_config_str_cache_mu);
-          g_pc_config_str_cache.cluster_config_version_ = cluster_config_version;
-          g_pc_config_str_cache.runtime_config_version_ = cached_runtime_config_version_;
-          g_pc_config_str_cache.inf_pc_configs_ = inf_pc_configs_;
-          g_pc_config_str_cache.config_str_.assign(buf, static_cast<size_t>(pos));
+          g_pc_config_str_cache = tl_pc_config_str_cache;
         }
       }
       if (OB_SUCC(ret)) {
@@ -3881,8 +3898,27 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
   const int64_t weak_read_refresh = config::weak_read_version_refresh_interval();
   const ObString &cur_special_ver = ObSpecialSysVarValues::version_;
   const bool can_use_cache = (schema_version > OB_CORE_SCHEMA_VERSION);
-  std::shared_ptr<const ParsedSysVarsSnapshot> cached_snap;
-  if (can_use_cache) {
+  std::shared_ptr<const ParsedSysVarsSnapshot> cached_snap_owner;
+  const ParsedSysVarsSnapshot *cached_snap = nullptr;
+  const bool local_snap_matches =
+      can_use_cache && !sys_var_created && !is_deserialized_
+      && sys_var_base_version_ == CACHED_SYS_VAR_VERSION
+      && sys_var_inc_info_.get_all_sys_var_ids().empty()
+      && OB_NOT_NULL(sys_vars_[0])
+      && sys_var_snapshot_
+      && sys_var_snapshot_->schema_version_ == schema_version
+      && sys_var_snapshot_->weak_read_refresh_interval_ == weak_read_refresh
+      && sys_var_snapshot_->special_version_.size() == static_cast<size_t>(cur_special_ver.length())
+      && (cur_special_ver.length() == 0
+          || 0 == MEMCMP(sys_var_snapshot_->special_version_.data(),
+                         cur_special_ver.ptr(),
+                         cur_special_ver.length()));
+  if (local_snap_matches) {
+    // Hot-pooled session already owns a matching immutable ParsedSysVarsSnapshot
+    // and will take the can_reuse_hot_sys_vars branch without calling clean_all_sys_vars():
+    // skip global mutex and shared_ptr atomic refcount churn.
+    cached_snap = sys_var_snapshot_.get();
+  } else if (can_use_cache) {
     std::lock_guard<std::mutex> lock(g_parsed_sys_vars_cache_mu);
     if (g_parsed_sys_vars_cache
         && g_parsed_sys_vars_cache->schema_version_ == schema_version
@@ -3892,13 +3928,14 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
             || 0 == MEMCMP(g_parsed_sys_vars_cache->special_version_.data(),
                            cur_special_ver.ptr(),
                            cur_special_ver.length()))) {
-      cached_snap = g_parsed_sys_vars_cache;
+      cached_snap_owner = g_parsed_sys_vars_cache;
+      cached_snap = cached_snap_owner.get();
     }
   }
 
   const bool can_reuse_hot_sys_vars =
-      OB_SUCC(ret) && cached_snap && !sys_var_created && !is_deserialized_
-      && sys_var_snapshot_ == cached_snap
+      OB_SUCC(ret) && cached_snap != nullptr && !sys_var_created && !is_deserialized_
+      && sys_var_snapshot_.get() == cached_snap
       && sys_var_base_version_ == CACHED_SYS_VAR_VERSION
       && sys_var_inc_info_.get_all_sys_var_ids().empty()
       && OB_NOT_NULL(sys_vars_[0]);
@@ -3919,7 +3956,7 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
     OX (influence_plan_var_indexs_.reset());
     sys_var_base_version_ = OB_INVALID_VERSION;
 
-    if (OB_SUCC(ret) && cached_snap) {
+    if (OB_SUCC(ret) && cached_snap != nullptr) {
       const int64_t var_cnt = get_sys_var_count();
       for (int64_t i = 0; OB_SUCC(ret) && i < var_cnt; ++i) {
         ObBasicSysVar *sv = NULL;
@@ -3943,12 +3980,12 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
         }
       }
       if (OB_SUCC(ret)) {
-        sys_var_snapshot_ = cached_snap;
+        sys_var_snapshot_ = cached_snap_owner;
       }
     }
   }
 
-  if (OB_SUCC(ret) && cached_snap) {
+  if (OB_SUCC(ret) && cached_snap != nullptr) {
     if (OB_SUCC(ret)) {
       sys_vars_cache_ = cached_snap->sys_vars_cache_;
       if (sys_vars_cache_.inc_log_row_value_option_) {

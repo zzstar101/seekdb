@@ -15,6 +15,10 @@
  */
 
 #define USING_LOG_PREFIX SQL_ENG
+#include <cmath>
+#if defined(__SSE2__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "sql/engine/expr/ob_expr_vector.h"
 #include "sql/engine/expr/ob_array_expr_utils.h"
 #include "data_plane/vector/ob_vector_norm.h"
@@ -199,6 +203,11 @@ int ObExprVectorL1Distance::calc_l1_distance(const ObExpr &expr, ObEvalCtx &ctx,
   return ObExprVectorDistance::calc_distance(expr, ctx, res_datum, ObVecDisType::MANHATTAN);
 }
 
+static int calc_l2_distance_batch(const ObExpr &expr,
+                                  ObEvalCtx &ctx,
+                                  const ObBitVector &skip,
+                                  const int64_t batch_size);
+
 ObExprVectorL2Distance::ObExprVectorL2Distance(ObIAllocator &alloc)
     : ObExprVectorDistance(alloc, T_FUN_SYS_L2_DISTANCE, N_VECTOR_L2_DISTANCE, 2, NOT_ROW_DIMENSION) {}
 
@@ -207,6 +216,7 @@ int ObExprVectorL2Distance::cg_expr(ObExprCGCtx &expr_cg_ctx, const ObRawExpr &r
 {
     int ret = OB_SUCCESS;  
     rt_expr.eval_func_ = ObExprVectorL2Distance::calc_l2_distance;
+    rt_expr.eval_batch_func_ = calc_l2_distance_batch;
     return ret;
 }
 
@@ -231,10 +241,117 @@ int ObExprVectorL2Squared::calc_l2_squared(const ObExpr &expr, ObEvalCtx &ctx, O
   return ObExprVectorDistance::calc_distance(expr, ctx, res_datum, ObVecDisType::EUCLIDEAN_SQUARED);
 }
 
-static int calc_cosine_distance_batch(const ObExpr &expr,
-                                      ObEvalCtx &ctx,
-                                      const ObBitVector &skip,
-                                      const int64_t batch_size)
+static inline int calc_cosine_f32_hoisted_norm(const float *a,
+                                               const float *b,
+                                               const uint32_t dim,
+                                               const double norm_b,
+                                               double &distance)
+{
+  int ret = OB_SUCCESS;
+  double ip = 0.0;
+  double norm_a = 0.0;
+  uint32_t i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256d v_ip = _mm256_setzero_pd();
+  __m256d v_na = _mm256_setzero_pd();
+  for (; i + 4 <= dim; i += 4) {
+    __m256d va = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+    __m256d vb = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+    v_ip = _mm256_fmadd_pd(va, vb, v_ip);
+    v_na = _mm256_fmadd_pd(va, va, v_na);
+  }
+  double ip_lanes[4];
+  double na_lanes[4];
+  _mm256_storeu_pd(ip_lanes, v_ip);
+  _mm256_storeu_pd(na_lanes, v_na);
+  ip = (ip_lanes[0] + ip_lanes[1]) + (ip_lanes[2] + ip_lanes[3]);
+  norm_a = (na_lanes[0] + na_lanes[1]) + (na_lanes[2] + na_lanes[3]);
+#elif defined(__SSE2__)
+  __m128d v_ip = _mm_setzero_pd();
+  __m128d v_na = _mm_setzero_pd();
+  for (; i + 2 <= dim; i += 2) {
+    __m128d va = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(a + i))));
+    __m128d vb = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + i))));
+    v_ip = _mm_add_pd(v_ip, _mm_mul_pd(va, vb));
+    v_na = _mm_add_pd(v_na, _mm_mul_pd(va, va));
+  }
+  double ip_lanes[2];
+  double na_lanes[2];
+  _mm_storeu_pd(ip_lanes, v_ip);
+  _mm_storeu_pd(na_lanes, v_na);
+  ip = ip_lanes[0] + ip_lanes[1];
+  norm_a = na_lanes[0] + na_lanes[1];
+#endif
+  for (; i < dim; ++i) {
+    const double da = static_cast<double>(a[i]);
+    const double db = static_cast<double>(b[i]);
+    ip += da * db;
+    norm_a += da * da;
+  }
+  if (OB_UNLIKELY(std::isinf(ip) || std::isinf(norm_a) || std::isinf(norm_b))) {
+    ret = OB_NUMERIC_OVERFLOW;
+  } else if (0.0 == norm_a || 0.0 == norm_b) {
+    ret = OB_ERR_NULL_VALUE;
+  } else {
+    const double denom = std::sqrt(norm_a * norm_b);
+    if (OB_UNLIKELY(0.0 == denom)) {
+      ret = OB_ERR_NULL_VALUE;
+    } else {
+      const double sim = ip / denom;
+      distance = common::ObVectorCosineDistance<float>::get_cosine_distance(sim);
+    }
+  }
+  return ret;
+}
+
+static inline int calc_l2_f32_simd(const float *a,
+                                   const float *b,
+                                   const uint32_t dim,
+                                   double &distance)
+{
+  int ret = OB_SUCCESS;
+  double sum = 0.0;
+  uint32_t i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256d v_sum = _mm256_setzero_pd();
+  for (; i + 4 <= dim; i += 4) {
+    __m256d va = _mm256_cvtps_pd(_mm_loadu_ps(a + i));
+    __m256d vb = _mm256_cvtps_pd(_mm_loadu_ps(b + i));
+    __m256d vd = _mm256_sub_pd(va, vb);
+    v_sum = _mm256_fmadd_pd(vd, vd, v_sum);
+  }
+  double lanes[4];
+  _mm256_storeu_pd(lanes, v_sum);
+  sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#elif defined(__SSE2__)
+  __m128d v_sum = _mm_setzero_pd();
+  for (; i + 2 <= dim; i += 2) {
+    __m128d va = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(a + i))));
+    __m128d vb = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + i))));
+    __m128d vd = _mm_sub_pd(va, vb);
+    v_sum = _mm_add_pd(v_sum, _mm_mul_pd(vd, vd));
+  }
+  double lanes[2];
+  _mm_storeu_pd(lanes, v_sum);
+  sum = lanes[0] + lanes[1];
+#endif
+  for (; i < dim; ++i) {
+    const double vd = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+    sum += vd * vd;
+  }
+  if (OB_UNLIKELY(std::isinf(sum))) {
+    ret = OB_NUMERIC_OVERFLOW;
+  } else {
+    distance = std::sqrt(sum);
+  }
+  return ret;
+}
+
+template <ObExprVectorDistance::ObVecDisType DisType>
+static int calc_vector_distance_batch_impl(const ObExpr &expr,
+                                           ObEvalCtx &ctx,
+                                           const ObBitVector &skip,
+                                           const int64_t batch_size)
 {
   int ret = OB_SUCCESS;
   ObExpr *arg_l = expr.args_[0];
@@ -254,8 +371,7 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
         continue;
       }
       guard.set_batch_idx(i);
-      if (OB_FAIL(ObExprVectorDistance::calc_distance(
-              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(expr, ctx, results[i], DisType))) {
       } else {
         eval_flags.set(i);
       }
@@ -300,7 +416,6 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
   } else if (OB_ISNULL(arr_r)) {
     return OB_ERR_UNEXPECTED;
   } else if (arr_r->get_array_type()->is_sparse_vector_type()) {
-    // Sparse vector cosine is unsupported; let scalar path return exact error/null semantics.
     ObEvalCtx::BatchInfoScopeGuard guard(ctx);
     guard.set_batch_size(batch_size);
     for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
@@ -308,8 +423,7 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
         continue;
       }
       guard.set_batch_idx(i);
-      if (OB_FAIL(ObExprVectorDistance::calc_distance(
-              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(expr, ctx, results[i], DisType))) {
       } else {
         eval_flags.set(i);
       }
@@ -334,8 +448,31 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
         continue;
       }
       guard.set_batch_idx(i);
-      if (OB_FAIL(ObExprVectorDistance::calc_distance(
-              expr, ctx, results[i], ObExprVectorCosineDistance::ObVecDisType::COSINE))) {
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(expr, ctx, results[i], DisType))) {
+      } else {
+        eval_flags.set(i);
+      }
+    }
+    return ret;
+  }
+
+  const ObCollectionArrayType *arr_type_r =
+      static_cast<const ObCollectionArrayType *>(arr_r->get_array_type());
+  const bool r_is_f32_vec =
+      OB_NOT_NULL(arr_type_r)
+      && arr_type_r->type_id_ == ObNestedType::OB_VECTOR_TYPE
+      && OB_NOT_NULL(arr_type_r->element_type_)
+      && arr_type_r->element_type_->type_id_ == ObNestedType::OB_BASIC_TYPE
+      && static_cast<const ObCollectionBasicType *>(arr_type_r->element_type_)->basic_meta_.get_obj_type() == ObFloatType;
+  if (!r_is_f32_vec) {
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(expr, ctx, results[i], DisType))) {
       } else {
         eval_flags.set(i);
       }
@@ -346,13 +483,57 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
   const float *data_r = reinterpret_cast<const float *>(arr_r->get_data());
   const uint32_t dim_r = arr_r->size();
   const bool r_has_null = arr_r->contain_null();
-  auto cos_fn = ObExprVectorCosineDistance::DisFunc<float>::distance_funcs[
-      static_cast<int64_t>(ObExprVectorCosineDistance::ObVecDisType::COSINE)];
-  if (OB_ISNULL(cos_fn)) {
-    return OB_NOT_SUPPORTED;
+  const bool l_is_dense_f32_vec =
+      arr_type_l->type_id_ == ObNestedType::OB_VECTOR_TYPE
+      && OB_NOT_NULL(arr_type_l->element_type_)
+      && arr_type_l->element_type_->type_id_ == ObNestedType::OB_BASIC_TYPE
+      && static_cast<const ObCollectionBasicType *>(arr_type_l->element_type_)->basic_meta_.get_obj_type() == ObFloatType;
+  if (arr_type_l->type_id_ == ObNestedType::OB_VECTOR_TYPE && !l_is_dense_f32_vec) {
+    ObEvalCtx::BatchInfoScopeGuard guard(ctx);
+    guard.set_batch_size(batch_size);
+    for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
+      if (skip.at(i) || eval_flags.at(i)) {
+        continue;
+      }
+      guard.set_batch_idx(i);
+      if (OB_FAIL(ObExprVectorDistance::calc_distance(expr, ctx, results[i], DisType))) {
+      } else {
+        eval_flags.set(i);
+      }
+    }
+    return ret;
+  }
+  const bool l_has_lob_header = arg_l->obj_meta_.has_lob_header();
+
+  // Hoist constant RHS squared norm once per batch for COSINE.
+  double norm_r = 0.0;
+  if (DisType == ObExprVectorDistance::ObVecDisType::COSINE) {
+    for (uint32_t k = 0; k < dim_r; ++k) {
+      const double db = static_cast<double>(data_r[k]);
+      norm_r += db * db;
+    }
   }
 
-  ObArenaAllocator row_alloc("VecCosBatch");
+  auto eval_row_distance = [&](const float *data_l, ObDatum &out_datum) -> int {
+    double distance = 0.0;
+    int calc_ret = OB_SUCCESS;
+    if (DisType == ObExprVectorDistance::ObVecDisType::COSINE) {
+      calc_ret = calc_cosine_f32_hoisted_norm(data_l, data_r, dim_r, norm_r, distance);
+    } else {
+      calc_ret = calc_l2_f32_simd(data_l, data_r, dim_r, distance);
+    }
+    if (OB_ERR_NULL_VALUE == calc_ret) {
+      out_datum.set_null();
+      calc_ret = OB_SUCCESS;
+    } else if (OB_SUCCESS == calc_ret) {
+      out_datum.set_double(distance);
+    }
+    return calc_ret;
+  };
+
+  ObArenaAllocator *fallback_alloc = nullptr;
+  alignas(ObArenaAllocator) char fallback_alloc_buf[sizeof(ObArenaAllocator)];
+
   for (int64_t i = 0; OB_SUCC(ret) && i < batch_size; ++i) {
     if (skip.at(i) || eval_flags.at(i)) {
       continue;
@@ -362,33 +543,84 @@ static int calc_cosine_distance_batch(const ObExpr &expr,
       eval_flags.set(i);
       continue;
     }
-    row_alloc.reuse();
     ObString blob_data = datums_l[i].get_string();
-    ObIArrayType *arr_l = nullptr;
-    if (OB_FAIL(ObTextStringHelper::read_real_string_data(
-            ctx.exec_ctx_, &row_alloc, ObLongTextType, CS_TYPE_BINARY, true, blob_data))) {
-    } else if (OB_FAIL(ObArrayTypeObjFactory::construct(row_alloc, *arr_type_l, arr_l, true))) {
-    } else if (OB_FAIL(arr_l->init(blob_data))) {
-    } else if (OB_UNLIKELY(arr_l->size() != dim_r)) {
-      ret = OB_ERR_INVALID_VECTOR_DIM;
-    } else if (arr_l->contain_null() || r_has_null) {
-      ret = OB_ERR_NULL_VALUE;
-    } else {
-      const float *data_l = reinterpret_cast<const float *>(arr_l->get_data());
-      double distance = 0.0;
-      if (OB_FAIL(cos_fn(data_l, data_r, dim_r, distance))) {
-        if (OB_ERR_NULL_VALUE == ret) {
-          results[i].set_null();
-          eval_flags.set(i);
-          ret = OB_SUCCESS;
+    // Zero-copy fast path for in-row dense float32 ObVectorF32Data LOBs.
+    bool handled_fast = false;
+    if (OB_LIKELY(l_is_dense_f32_vec && l_has_lob_header
+                  && blob_data.length() >= static_cast<int64_t>(offsetof(ObLobCommon, buffer_)))) {
+      const ObLobCommon *lob = reinterpret_cast<const ObLobCommon *>(blob_data.ptr());
+      if (OB_LIKELY(lob->is_valid() && lob->in_row_ && !lob->is_mem_loc_
+                    && !lob->opt_compress_ && !lob->opt_deduplicate_ && !lob->has_content_type_)) {
+        const int64_t hdr_size = static_cast<int64_t>(offsetof(ObLobCommon, buffer_))
+            + (lob->is_init_ ? static_cast<int64_t>(sizeof(ObLobData)) : 0);
+        if (OB_LIKELY(blob_data.length() >= hdr_size)) {
+          const int64_t byte_size = lob->get_byte_size(blob_data.length());
+          if (OB_LIKELY(byte_size >= 0
+                        && hdr_size + byte_size <= blob_data.length()
+                        && (byte_size % static_cast<int64_t>(sizeof(float))) == 0)) {
+            handled_fast = true;
+            const uint32_t dim_l = static_cast<uint32_t>(byte_size / static_cast<int64_t>(sizeof(float)));
+            if (OB_UNLIKELY(dim_l != dim_r)) {
+              ret = OB_ERR_INVALID_VECTOR_DIM;
+            } else if (OB_UNLIKELY(r_has_null)) {
+              ret = OB_ERR_NULL_VALUE;
+            } else {
+              const float *data_l = reinterpret_cast<const float *>(lob->get_inrow_data_ptr());
+              if (OB_FAIL(eval_row_distance(data_l, results[i]))) {
+              } else {
+                eval_flags.set(i);
+              }
+            }
+          }
         }
+      }
+    }
+    if (!handled_fast && OB_SUCC(ret)) {
+      if (OB_ISNULL(fallback_alloc)) {
+        fallback_alloc = new (fallback_alloc_buf) ObArenaAllocator("VecDisBatch");
       } else {
-        results[i].set_double(distance);
-        eval_flags.set(i);
+        fallback_alloc->reuse();
+      }
+      ObIArrayType *arr_l = nullptr;
+      if (OB_FAIL(ObTextStringHelper::read_real_string_data(
+              ctx.exec_ctx_, fallback_alloc, ObLongTextType, CS_TYPE_BINARY, l_has_lob_header, blob_data))) {
+      } else if (OB_FAIL(ObArrayTypeObjFactory::construct(*fallback_alloc, *arr_type_l, arr_l, true))) {
+      } else if (OB_FAIL(arr_l->init(blob_data))) {
+      } else if (OB_UNLIKELY(arr_l->size() != dim_r)) {
+        ret = OB_ERR_INVALID_VECTOR_DIM;
+      } else if (arr_l->contain_null() || r_has_null) {
+        ret = OB_ERR_NULL_VALUE;
+      } else {
+        const float *data_l = reinterpret_cast<const float *>(arr_l->get_data());
+        if (OB_FAIL(eval_row_distance(data_l, results[i]))) {
+        } else {
+          eval_flags.set(i);
+        }
       }
     }
   }
+  if (OB_NOT_NULL(fallback_alloc)) {
+    fallback_alloc->~ObArenaAllocator();
+  }
   return ret;
+}
+
+static int calc_cosine_distance_batch(const ObExpr &expr,
+                                      ObEvalCtx &ctx,
+                                      const ObBitVector &skip,
+                                      const int64_t batch_size)
+{
+  return calc_vector_distance_batch_impl<ObExprVectorDistance::ObVecDisType::COSINE>(
+      expr, ctx, skip, batch_size);
+}
+
+static int calc_l2_distance_batch(const ObExpr &expr,
+                                  ObEvalCtx &ctx,
+                                  const ObBitVector &skip,
+                                  const int64_t batch_size)
+{
+  return calc_vector_distance_batch_impl<ObExprVectorDistance::ObVecDisType::EUCLIDEAN>(
+      expr, ctx, skip, batch_size);
 }
 
 ObExprVectorCosineDistance::ObExprVectorCosineDistance(ObIAllocator &alloc)

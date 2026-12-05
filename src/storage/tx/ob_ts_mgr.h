@@ -36,6 +36,7 @@ public:
   virtual ~ObTsMgr() = default;
 
   virtual int get_gts(share::SCN &scn);
+  virtual int get_read_only_gts(share::SCN &scn);
   virtual int get_gts(const MonotonicTs stc,
                       share::SCN &scn,
                       MonotonicTs &receive_gts_ts);

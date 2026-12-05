@@ -15,6 +15,7 @@
  */
 
 #define USING_LOG_PREFIX RPC_OBMYSQL
+#include <atomic>
 #include "observer/mysql/obsm_conn_callback.h"
 #include "share/rc/ob_server_runtime.h"
 #include "rpc/obmysql/ob_sql_sock_session.h"
@@ -74,10 +75,29 @@ int ObSMConnectionCallback::init(ObSqlSockSession& sess, ObSMConnection& conn)
   // right after this callback returns; here we only create what it needs —
   // the session id and the scramble the later auth check verifies against.
   RLOCAL(common::ObMysqlRandom, thread_scramble_rand);
+  static std::atomic<int64_t> g_cached_ac_schema_ver{OB_INVALID_VERSION};
+  static std::atomic<int64_t> g_cached_ac_val{1};
   int64_t autocommit = 0;
   if (OB_FAIL(sm_conn_init(conn))) {
-  } else if (OB_FAIL(share::schema::ObSchemaUtils::get_runtime_int_variable(
-                 *GCTX.schema_service_, share::SYS_VAR_AUTOCOMMIT, autocommit))) {
+  } else {
+    int64_t cur_ver = OB_INVALID_VERSION;
+    const bool hit_ac_cache =
+        OB_NOT_NULL(GCTX.schema_service_)
+        && OB_SUCCESS == GCTX.schema_service_->get_runtime_refreshed_schema_version(cur_ver)
+        && cur_ver > OB_CORE_SCHEMA_VERSION
+        && cur_ver == g_cached_ac_schema_ver.load(std::memory_order_acquire);
+    if (hit_ac_cache) {
+      autocommit = g_cached_ac_val.load(std::memory_order_relaxed);
+    } else if (OB_FAIL(share::schema::ObSchemaUtils::get_runtime_int_variable(
+                   *GCTX.schema_service_, share::SYS_VAR_AUTOCOMMIT, autocommit))) {
+    } else if (0 == autocommit || 1 == autocommit) {
+      if (cur_ver > OB_CORE_SCHEMA_VERSION) {
+        g_cached_ac_val.store(autocommit, std::memory_order_relaxed);
+        g_cached_ac_schema_ver.store(cur_ver, std::memory_order_release);
+      }
+    }
+  }
+  if (OB_FAIL(ret)) {
   } else if (OB_UNLIKELY(0 != autocommit && 1 != autocommit)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("unexpected global autocommit", K(ret), K(autocommit));

@@ -17,8 +17,11 @@
 #ifndef OCEANBASE_OBSERVER_OMT_OB_SERVER_RUNTIME_H_
 #define OCEANBASE_OBSERVER_OMT_OB_SERVER_RUNTIME_H_
 
+#include <atomic>
+#include <chrono>
 #include <stdint.h>
 #include <cmath>
+#include <thread>
 #include "lib/time/ob_time_utility.h"
 #include "lib/list/ob_dlist.h"
 #include "lib/queue/ob_priority_queue.h"
@@ -291,7 +294,110 @@ protected:
   volatile uint64_t recv_task_cnt_;
 
 public:
-  common::ObLatch lock_;
+// Per-CPU sharded RW lock that supports cross-thread read unlock (connections
+// acquire the read lock on a ReqWorker during login and release it on a sql-nio
+// reactor thread during close) without contending on a single atomic word or
+// exhausting per-thread TCRef slots.
+class ShardedRuntimeRWLock
+{
+public:
+  static constexpr int64_t SLOT_CNT = 64;
+  static constexpr int64_t SLOT_MASK = SLOT_CNT - 1;
+  struct alignas(64) Slot
+  {
+    std::atomic<int64_t> cnt{0};
+  };
+
+  ShardedRuntimeRWLock() : wr_latch_(), write_pending_(false), writer_tid_(0) {}
+
+  int try_rdlock()
+  {
+    if (OB_UNLIKELY(write_pending_.load(std::memory_order_acquire))) {
+      return common::OB_EAGAIN;
+    }
+    const int64_t slot = static_cast<int64_t>(icpu_id()) & SLOT_MASK;
+    slots_[slot].cnt.fetch_add(1, std::memory_order_seq_cst);
+    if (OB_UNLIKELY(write_pending_.load(std::memory_order_seq_cst))) {
+      slots_[slot].cnt.fetch_sub(1, std::memory_order_seq_cst);
+      return common::OB_EAGAIN;
+    }
+    return common::OB_SUCCESS;
+  }
+
+  int rdlock()
+  {
+    while (true) {
+      if (common::OB_SUCCESS == try_rdlock()) {
+        return common::OB_SUCCESS;
+      }
+      if (common::OB_SUCCESS == wr_latch_.rdlock(common::ObLatchIds::SERVER_RUNTIME_LOCK)) {
+        (void)wr_latch_.unlock();
+      }
+    }
+  }
+
+  int try_wrlock()
+  {
+    const uint32_t uid = static_cast<uint32_t>(GETTID());
+    if (common::OB_SUCCESS != wr_latch_.try_wrlock(common::ObLatchIds::SERVER_RUNTIME_LOCK, &uid)) {
+      return common::OB_EAGAIN;
+    }
+    write_pending_.store(true, std::memory_order_seq_cst);
+    if (sum_readers() != 0) {
+      write_pending_.store(false, std::memory_order_seq_cst);
+      (void)wr_latch_.unlock(&uid);
+      return common::OB_EAGAIN;
+    }
+    writer_tid_.store(uid, std::memory_order_release);
+    return common::OB_SUCCESS;
+  }
+
+  int wrlock()
+  {
+    const uint32_t uid = static_cast<uint32_t>(GETTID());
+    if (common::OB_SUCCESS != wr_latch_.wrlock(common::ObLatchIds::SERVER_RUNTIME_LOCK, INT64_MAX, &uid)) {
+      return common::OB_EAGAIN;
+    }
+    write_pending_.store(true, std::memory_order_seq_cst);
+    while (sum_readers() != 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    writer_tid_.store(uid, std::memory_order_release);
+    return common::OB_SUCCESS;
+  }
+
+  int unlock()
+  {
+    const uint32_t uid = static_cast<uint32_t>(GETTID());
+    if (OB_UNLIKELY(uid != 0 && writer_tid_.load(std::memory_order_acquire) == uid)) {
+      writer_tid_.store(0, std::memory_order_relaxed);
+      write_pending_.store(false, std::memory_order_seq_cst);
+      return wr_latch_.unlock(&uid) == common::OB_SUCCESS
+          ? common::OB_SUCCESS
+          : common::OB_EAGAIN;
+    }
+    const int64_t slot = static_cast<int64_t>(icpu_id()) & SLOT_MASK;
+    slots_[slot].cnt.fetch_sub(1, std::memory_order_seq_cst);
+    return common::OB_SUCCESS;
+  }
+
+private:
+  int64_t sum_readers() const
+  {
+    int64_t total = 0;
+    for (int64_t i = 0; i < SLOT_CNT; ++i) {
+      total += slots_[i].cnt.load(std::memory_order_seq_cst);
+    }
+    return total;
+  }
+
+  common::ObLatch wr_latch_;
+  std::atomic<bool> write_pending_;
+  std::atomic<uint32_t> writer_tid_;
+  Slot slots_[SLOT_CNT];
+};
+
+  ShardedRuntimeRWLock lock_;
 
   WList workers_;
   lib::ObMutex workers_lock_;
@@ -305,40 +411,27 @@ public:
 
 inline int ObServerRuntime::rdlock()
 {
-  return lock_.rdlock(common::ObLatchIds::SERVER_RUNTIME_LOCK) == common::OB_SUCCESS
-      ? common::OB_SUCCESS
-      : common::OB_EAGAIN;
+  return lock_.rdlock();
 }
 
 inline int ObServerRuntime::wrlock()
 {
-  uint32_t puid = static_cast<uint32_t>(GETTID());
-  return lock_.wrlock(common::ObLatchIds::SERVER_RUNTIME_LOCK, INT64_MAX, &puid) == common::OB_SUCCESS
-      ? common::OB_SUCCESS
-      : common::OB_EAGAIN;
+  return lock_.wrlock();
 }
 
 inline int ObServerRuntime::try_rdlock()
 {
-  return lock_.try_rdlock(common::ObLatchIds::SERVER_RUNTIME_LOCK) == common::OB_SUCCESS
-      ? common::OB_SUCCESS
-      : common::OB_EAGAIN;
+  return lock_.try_rdlock();
 }
 
 inline int ObServerRuntime::try_wrlock()
 {
-  uint32_t puid = static_cast<uint32_t>(GETTID());
-  return lock_.try_wrlock(common::ObLatchIds::SERVER_RUNTIME_LOCK, &puid) == common::OB_SUCCESS
-      ? common::OB_SUCCESS
-      : common::OB_EAGAIN;
+  return lock_.try_wrlock();
 }
 
 inline int ObServerRuntime::unlock()
 {
-  uint32_t puid = static_cast<uint32_t>(GETTID());
-  return lock_.unlock(&puid) == common::OB_SUCCESS
-      ? common::OB_SUCCESS
-      : common::OB_EAGAIN;
+  return lock_.unlock();
 }
 
 } // end of namespace omt

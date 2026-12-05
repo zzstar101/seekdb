@@ -41,6 +41,19 @@ int ObTsMgr::get_gts(SCN &scn)
   return ret;
 }
 
+int ObTsMgr::get_read_only_gts(SCN &scn)
+{
+  int ret = OB_SUCCESS;
+  int64_t gts = 0;
+  if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::transaction::ObTimestampAccess>()->get_read_only_number(gts))) {
+    if (OB_EAGAIN != ret) {
+      TRANS_LOG(WARN, "get read-only local timestamp failed", KR(ret));
+    }
+  } else if (OB_FAIL(scn.convert_for_gts(gts))) {
+  }
+  return ret;
+}
+
 int ObTsMgr::get_gts(const MonotonicTs stc,
                      SCN &scn,
                      MonotonicTs &receive_gts_ts)

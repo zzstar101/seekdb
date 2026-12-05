@@ -624,9 +624,10 @@ pub unsafe fn nio_prepare_commit(
 /// clone keeps Conn alive even when this commit clears REQUEST_BUSY and a
 /// concurrent close subsequently releases the connection-scoped owner before
 /// this function returns. The delivery callback may still be returning on the
-/// io thread; Rust retains the body for it. Empty responses complete inline;
-/// non-empty output is handed to the owning reactor so socket writes stay
-/// concentrated on the SQL-NIO threads.
+/// io thread; Rust retains the body for it. Empty responses and plain,
+/// uncompressed responses that drain non-blockingly complete inline; TLS,
+/// compressed, or `WouldBlock` responses fall back to the owning reactor's
+/// commit queue.
 pub unsafe fn nio_commit_request(connection_handle: *mut NioConnectionHandle, generation: u64) {
     let conn = match unsafe { connection_handle.as_ref() } {
         Some(handle) if !handle.conn.close_notified.load(Ordering::Acquire) => {
@@ -635,7 +636,14 @@ pub unsafe fn nio_commit_request(connection_handle: *mut NioConnectionHandle, ge
         None => return,
         Some(_) => return,
     };
-    let (committed, released_body, released_mid_body, released_login) = {
+    let (
+        committed,
+        disarm_failed,
+        wake_blocking_writer,
+        released_body,
+        released_mid_body,
+        released_login,
+    ) = {
         let mut g = conn.mu.lock().unwrap();
         if !valid_request_generation(&conn, generation) {
             return;
@@ -650,11 +658,15 @@ pub unsafe fn nio_commit_request(connection_handle: *mut NioConnectionHandle, ge
                 let released_login = g.login.take();
                 g.final_response = FinalResponseState::Committed(continuation);
 
+                let disarm_failed = try_flush_plain_commit_locked(&conn, &mut g);
+                let wake_blocking_writer = g.transport_is_idle() && g.write_waiters > 0;
                 let completed = take_final_completion_locked(&mut g);
                 let finished = completed
                     .and_then(|generation| finish_worker_request_locked(&conn, &mut g, generation));
                 (
                     Some((completed, finished)),
+                    disarm_failed,
+                    wake_blocking_writer,
                     released_body,
                     released_mid_body,
                     released_login,
@@ -664,12 +676,15 @@ pub unsafe fn nio_commit_request(connection_handle: *mut NioConnectionHandle, ge
             | FinalResponseState::Staged { .. }
             | FinalResponseState::Prepared(_)
             | FinalResponseState::Committed(_)
-            | FinalResponseState::CompletionQueued(_) => (None, None, None, None),
+            | FinalResponseState::CompletionQueued(_) => (None, false, false, None, None, None),
         }
     };
     drop(released_body);
     drop(released_mid_body);
     drop(released_login);
+    if wake_blocking_writer || disarm_failed {
+        conn.write_done.notify_all();
+    }
     let (completed, finished) = match committed {
         Some(committed) => committed,
         None => return,
@@ -692,6 +707,37 @@ pub unsafe fn nio_commit_request(connection_handle: *mut NioConnectionHandle, ge
             let _ = conn.waker.wake();
         }
     }
+}
+
+/// Attempts a non-blocking plain socket write directly on the committing thread
+/// when the stream is uncompressed and not using TLS.
+///
+/// Returns `true` if disarming a previously armed `WRITABLE` interest failed so
+/// the caller can notify any blocked writers after releasing `conn.mu`.
+pub(crate) fn try_flush_plain_commit_locked(conn: &Arc<Conn>, g: &mut ConnInner) -> bool {
+    if g.tls.is_some()
+        || g.req_compressed
+        || g.output_is_empty()
+        || conn.err.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let drained = flush_plain_locked(conn, g);
+    let failed = conn.err.load(Ordering::Acquire);
+    if drained && g.want_write {
+        g.want_write = false;
+        if !failed
+            && conn
+                .reg
+                .reregister(&mut g.sock, conn.token, Interest::READABLE)
+                .is_err()
+        {
+            conn.err.store(true, Ordering::Release);
+            g.clear_output();
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn take_final_completion_locked(g: &mut ConnInner) -> Option<u64> {
@@ -814,5 +860,218 @@ pub(crate) fn finish_worker_request(conn: &Arc<Conn>, generation: u64) {
     };
     if let Some(finished) = finished {
         publish_finish(conn, finished);
+    }
+}
+
+#[cfg(all(test, feature = "native-network"))]
+mod tests {
+    use super::*;
+
+    struct TestConnHarness {
+        _poll: Poll,
+        conn: Arc<Conn>,
+        client: std::net::TcpStream,
+    }
+
+    impl TestConnHarness {
+        fn new() -> Self {
+            let poll = Poll::new().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = std::net::TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let server = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => break sock,
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            server.set_nodelay(true).unwrap();
+            let mut stream = ConnStream::from(server);
+            let token = Token(FIRST_CONN);
+            poll.registry()
+                .register(&mut stream, token, Interest::READABLE)
+                .unwrap();
+            let reg = Arc::new(poll.registry().try_clone().unwrap());
+            let waker = Arc::new(Waker::new(poll.registry(), WAKER).unwrap());
+            let conn = Arc::new(Conn {
+                token,
+                server_caps: 0,
+                tls_config: None,
+                mu: Mutex::new(ConnInner {
+                    sock: stream,
+                    tls: None,
+                    expected_login_seq: 1,
+                    tls_arm_pending: false,
+                    inbuf: Vec::new(),
+                    rpos: 0,
+                    drain_stopped_at_budget: false,
+                    outbuf: Vec::new(),
+                    out_pos: 0,
+                    want_write: false,
+                    write_waiters: 0,
+                    final_response: FinalResponseState::Idle,
+                    response: ResponseWriter::new(),
+                    read_state: ReadState::Command,
+                    inner_buf: Vec::new(),
+                    inner_rpos: 0,
+                    compressed_wire_bytes: 0,
+                    mid_request_body: None,
+                    next_mid_request_lease: 0,
+                    active_request_body: None,
+                    initial_body_spare: Vec::new(),
+                    req_compressed: false,
+                    next_comp_seq: 0,
+                    login: None,
+                }),
+                write_done: Condvar::new(),
+                mid_read_signal: Mutex::new(MidReadSignal::default()),
+                mid_read_ready: Condvar::new(),
+                session_storage: CppSessionStorage::new(64),
+                reg,
+                waker,
+                reactor_polling: Arc::new(AtomicBool::new(false)),
+                closes: Arc::new(Mutex::new(Vec::new())),
+                ready: Arc::new(Mutex::new(Vec::new())),
+                commits: Arc::new(Mutex::new(Vec::new())),
+                completions: Arc::new(Mutex::new(Vec::new())),
+                err: AtomicBool::new(false),
+                peer_closed: AtomicBool::new(false),
+                need_shutdown: AtomicBool::new(false),
+                sql_session_bound: AtomicBool::new(false),
+                max_packet_size: AtomicUsize::new(MAX_LOGIN_BODY_LEN),
+                raw_caps: AtomicU32::new(0),
+                transport_caps: AtomicU32::new(0),
+                session_constructed: AtomicBool::new(false),
+                disconnect_notified: AtomicBool::new(false),
+                close_notified: AtomicBool::new(false),
+                close_requested: AtomicBool::new(false),
+                request_gate: Mutex::new(()),
+                request_state: AtomicU8::new(0),
+                request_generation: AtomicU64::new(0),
+            });
+            Self {
+                _poll: poll,
+                conn,
+                client,
+            }
+        }
+
+        fn stage_committed_request(&self, payload: &[u8]) -> u64 {
+            let generation = begin_worker_request(&self.conn, false).unwrap();
+            let _ = install_active_request_body(&self.conn, generation, 1, b"SELECT 1".to_vec())
+                .unwrap();
+            let mut g = self.conn.mu.lock().unwrap();
+            g.outbuf.extend_from_slice(payload);
+            g.final_response = FinalResponseState::Committed(RequestContinuation {
+                generation,
+                auth_outcome: AuthOutcome::NoChange,
+            });
+            generation
+        }
+    }
+
+    #[test]
+    fn inline_commit_flush_drains_plain_response_and_disarms_writable() {
+        let mut h = TestConnHarness::new();
+        let payload = b"\x07\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00";
+        let generation = h.stage_committed_request(payload);
+        {
+            let mut g = h.conn.mu.lock().unwrap();
+            h.conn
+                .reg
+                .reregister(&mut g.sock, h.conn.token, Interest::READABLE | Interest::WRITABLE)
+                .unwrap();
+            g.want_write = true;
+            let released = release_active_request_body_locked(&mut g, generation);
+            assert!(released.is_none(), "callback_active keeps active body alive");
+            assert!(!try_flush_plain_commit_locked(&h.conn, &mut g));
+            assert!(g.output_is_empty());
+            assert!(!g.want_write, "WRITABLE interest must be disarmed after full drain");
+            let completed = take_final_completion_locked(&mut g);
+            assert_eq!(completed, Some(generation));
+            let finished = finish_worker_request_locked(&h.conn, &mut g, generation).unwrap();
+            drop(g);
+            publish_finish(&h.conn, finished);
+        }
+        assert!(!h.conn.request_is_busy());
+        assert!(h.conn.commits.lock().unwrap().is_empty());
+        assert!(h.conn.ready.lock().unwrap().is_empty());
+        assert!(finish_active_request_callback(&h.conn, generation, true));
+
+        let mut received = vec![0u8; payload.len()];
+        h.client.read_exact(&mut received).unwrap();
+        assert_eq!(received.as_slice(), payload);
+    }
+
+    #[test]
+    fn inline_commit_flush_publishes_pipelined_input_and_close_race() {
+        let mut h = TestConnHarness::new();
+        let payload = b"ok-pipelined";
+        let generation = h.stage_committed_request(payload);
+        {
+            let mut g = h.conn.mu.lock().unwrap();
+            g.inbuf.extend_from_slice(b"\x01\x00\x00\x00\x01");
+            assert!(!try_flush_plain_commit_locked(&h.conn, &mut g));
+            let completed = take_final_completion_locked(&mut g).unwrap();
+            let finished = finish_worker_request_locked(&h.conn, &mut g, completed).unwrap();
+            assert!(finished.buffered_input);
+            drop(g);
+            publish_finish(&h.conn, finished);
+        }
+        assert_eq!(*h.conn.ready.lock().unwrap(), vec![h.conn.token]);
+        assert!(finish_active_request_callback(&h.conn, generation, true));
+        let mut received = vec![0u8; payload.len()];
+        h.client.read_exact(&mut received).unwrap();
+        assert_eq!(received.as_slice(), payload);
+
+        let generation2 = h.stage_committed_request(b"ok-closing");
+        h.conn.close_requested.store(true, Ordering::Release);
+        {
+            let mut g = h.conn.mu.lock().unwrap();
+            let _ = release_active_request_body_locked(&mut g, generation2);
+            assert!(!try_flush_plain_commit_locked(&h.conn, &mut g));
+            let completed = take_final_completion_locked(&mut g).unwrap();
+            let finished = finish_worker_request_locked(&h.conn, &mut g, completed).unwrap();
+            drop(g);
+            publish_finish(&h.conn, finished);
+        }
+        assert!(!h.conn.request_is_busy());
+        assert_eq!(*h.conn.closes.lock().unwrap(), vec![h.conn.token]);
+        assert!(finish_active_request_callback(&h.conn, generation2, true));
+    }
+
+    #[test]
+    fn inline_commit_flush_skips_compressed_and_falls_back_on_partial_write() {
+        let h = TestConnHarness::new();
+        let generation = h.stage_committed_request(b"compressed-response");
+        {
+            let mut g = h.conn.mu.lock().unwrap();
+            g.req_compressed = true;
+            assert!(!try_flush_plain_commit_locked(&h.conn, &mut g));
+            assert!(!g.output_is_empty());
+            assert!(take_final_completion_locked(&mut g).is_none());
+        }
+        assert!(h.conn.request_is_busy());
+        assert!(finish_active_request_callback(&h.conn, generation, true));
+
+        // Large payload without client reading fills the loopback send buffer
+        // and exercises partial-write / WouldBlock fallback without clearing REQUEST_BUSY.
+        let h2 = TestConnHarness::new();
+        let large = vec![b'z'; 16 * 1024 * 1024];
+        let generation2 = h2.stage_committed_request(&large);
+        {
+            let mut g = h2.conn.mu.lock().unwrap();
+            assert!(!try_flush_plain_commit_locked(&h2.conn, &mut g));
+            assert!(!g.output_is_empty(), "send buffer should saturate before draining 16 MiB");
+            assert!(take_final_completion_locked(&mut g).is_none());
+        }
+        assert!(h2.conn.request_is_busy());
+        assert!(finish_active_request_callback(&h2.conn, generation2, true));
     }
 }

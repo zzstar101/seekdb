@@ -17,6 +17,7 @@
 #ifndef _OCEABASE_SQL_SESSION_OB_SQL_SESSION_MGR_H_
 #define _OCEABASE_SQL_SESSION_OB_SQL_SESSION_MGR_H_
 
+#include <atomic>
 #include "lib/container/ob_concurrent_bitset.h"
 #include "query/ob_i_active_snapshot_service.h"
 #include "query/session/ob_deadlock_session.h"
@@ -83,6 +84,7 @@ public:
   int get_session(uint32_t sessid, ObSQLSessionInfo *&sess_info);
   int inc_session_ref(const ObSQLSessionInfo *my_session);
   int free_session(const ObFreeSessionCtx &ctx);
+  int del_session_fast(const uint32_t sessid) { return sessinfo_map_.del(Key(sessid)); }
 
   int get_session_count(int64_t &sess_cnt);
 
@@ -208,6 +210,7 @@ private:
   HashMap sessinfo_map_;
   // Monotonically increasing session id allocator. Wraps around at UINT32_MAX, skips 0.
   uint32_t next_sessid_ CACHE_ALIGNED;
+  std::atomic<bool> sessid_wrapped_;
   common::ObIDebugSyncBroadcaster *debug_sync_broadcaster_;
   ObPsCache *ps_cache_;
   ObConnectResourceMgr *connect_resource_manager_;

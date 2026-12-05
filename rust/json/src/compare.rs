@@ -125,18 +125,39 @@ pub fn contains_with<C: ScalarComparator>(
     scalar: &mut C,
 ) -> Result<bool, OrderError<C::Error>> {
     let cand_kind = candidate.json_type()?;
+    let cand_bytes = if cand_kind.is_string() {
+        Some(candidate.string_bytes()?)
+    } else {
+        None
+    };
+    contains_with_preparsed(target, candidate, cand_kind, cand_bytes, scalar)
+}
+
+pub(crate) fn contains_with_preparsed<C: ScalarComparator>(
+    target: BinaryValue<'_>,
+    candidate: BinaryValue<'_>,
+    cand_kind: JsonType,
+    cand_bytes: Option<&[u8]>,
+    scalar: &mut C,
+) -> Result<bool, OrderError<C::Error>> {
     if !cand_kind.is_container() {
         let target_kind = target.json_type()?;
         if !target_kind.is_container() {
             return equal_with(target, candidate, scalar);
         }
         if target_kind == JsonType::Array {
-            let len = target.len()?;
+            let Some(container) = target.container_meta()? else {
+                return Err(
+                    BinaryError::new(BinaryErrorKind::InvalidType, target.storage_offset()).into(),
+                );
+            };
+            if container.count == 0 {
+                return Ok(false);
+            }
             let mut has_nested_container = false;
-            if cand_kind.is_string() {
-                let cand_bytes = candidate.string_bytes()?;
-                for idx in 0..len {
-                    let child = target.value(idx)?;
+            if let Some(cand_bytes) = cand_bytes {
+                for idx in 0..container.count {
+                    let child = target.value_in_container(container, idx)?;
                     let ck = child.json_type()?;
                     if ck.is_container() {
                         has_nested_container = true;
@@ -153,8 +174,8 @@ pub fn contains_with<C: ScalarComparator>(
                     }
                 }
             } else {
-                for idx in 0..len {
-                    let child = target.value(idx)?;
+                for idx in 0..container.count {
+                    let child = target.value_in_container(container, idx)?;
                     let ck = child.json_type()?;
                     if ck.is_container() {
                         has_nested_container = true;
@@ -173,6 +194,82 @@ pub fn contains_with<C: ScalarComparator>(
     let mut result = false;
     contains_with_state(target, candidate, &mut result, scalar)?;
     Ok(result)
+}
+
+/// Evaluates `contains_with(target, c_0) || contains_with(target, c_1) || ...`
+/// in a single pass over `target`'s container metadata when every candidate is a
+/// valid `JsonType::String`, while preserving exact left-to-right short-circuit
+/// and `TYPE_COMPARISON` error semantics on nested containers or unsupported types.
+pub fn contains_any_string_with<C: ScalarComparator>(
+    target: BinaryValue<'_>,
+    candidates: &[BinaryValue<'_>],
+    cand_bytes: &[&[u8]],
+    scalar: &mut C,
+) -> Result<bool, OrderError<C::Error>> {
+    debug_assert_eq!(candidates.len(), cand_bytes.len());
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let target_kind = target.json_type()?;
+    if !target_kind.is_container() {
+        return match TYPE_COMPARISON[target_kind as usize][JsonType::String as usize] {
+            0 => {
+                let tb = target.string_bytes()?;
+                Ok(cand_bytes.contains(&tb))
+            }
+            2 => Err(OrderError::UnsupportedTypes),
+            _ => Ok(false),
+        };
+    }
+    if target_kind == JsonType::Array {
+        let Some(container) = target.container_meta()? else {
+            return Err(
+                BinaryError::new(BinaryErrorKind::InvalidType, target.storage_offset()).into(),
+            );
+        };
+        if container.count == 0 {
+            return Ok(false);
+        }
+        let mut matched_later = false;
+        let mut need_fallback = false;
+        let first_cand = cand_bytes[0];
+        let rest_cands = &cand_bytes[1..];
+        for idx in 0..container.count {
+            let child = target.value_in_container(container, idx)?;
+            let ck = child.json_type()?;
+            if ck.is_container() {
+                need_fallback = true;
+                break;
+            }
+            match TYPE_COMPARISON[ck as usize][JsonType::String as usize] {
+                0 => {
+                    let tb = child.string_bytes()?;
+                    if tb == first_cand {
+                        // Candidate 0 matched prior to any unsupported element/container,
+                        // matching exact left-to-right OR short-circuit semantics.
+                        return Ok(true);
+                    }
+                    if !matched_later && rest_cands.contains(&tb) {
+                        matched_later = true;
+                    }
+                }
+                2 => {
+                    need_fallback = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !need_fallback {
+            return Ok(matched_later);
+        }
+    }
+    for (&cand, &cb) in candidates.iter().zip(cand_bytes.iter()) {
+        if contains_with_preparsed(target, cand, JsonType::String, Some(cb), scalar)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn overlaps_with<C: ScalarComparator>(
@@ -208,8 +305,11 @@ pub fn member_of_with<C: ScalarComparator>(
     if target.json_type()? != JsonType::Array {
         return equal_with(candidate, target, scalar);
     }
-    for index in 0..target.len()? {
-        if equal_with(candidate, target.value(index)?, scalar)? {
+    let Some(container) = target.container_meta()? else {
+        return Err(BinaryError::new(BinaryErrorKind::InvalidType, target.storage_offset()).into());
+    };
+    for index in 0..container.count {
+        if equal_with(candidate, target.value_in_container(container, index)?, scalar)? {
             return Ok(true);
         }
     }

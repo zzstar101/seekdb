@@ -95,13 +95,13 @@ private:
                           bool force_sync_resp,
                           bool &async_resp_used,
                           bool &need_disconnect);
-  void check_is_trans_ctrl_cmd(const ObString &sql,
-                               bool &is_trans_ctrl_cmd,
-                               stmt::StmtType &stmt_type);
-  bool try_match_fast_set_session_cmd(const ObString &sql,
-                                      sql::ObSQLSessionInfo &session,
-                                      bool &executed,
-                                      int &exec_ret);
+  static void check_is_trans_ctrl_cmd(const ObString &sql,
+                                      bool &is_trans_ctrl_cmd,
+                                      stmt::StmtType &stmt_type);
+  static bool try_match_fast_set_session_cmd(const ObString &sql,
+                                             sql::ObSQLSessionInfo &session,
+                                             bool &executed,
+                                             int &exec_ret);
   int do_process_fast_set_session(sql::ObSQLSessionInfo &session,
                                   bool has_more_result,
                                   bool &need_disconnect,
@@ -123,6 +123,12 @@ private:
                                 common::ParamStore &params);
 public:
   static const int64_t MAX_SELF_OBJ_SIZE = 2.5 * 1024L;
+  // Self-contained, non-blocking reactor fast-path for O(1) pure-memory
+  // protocol commands (SET SESSION / AUTOCOMMIT, clean START TRANSACTION,
+  // clean read-only ROLLBACK, clean COM_QUIT). Returns true if fully handled
+  // and committed inline on the sql-nio thread; returns false to enqueue
+  // normally onto ReqWorker without modifying request or NIO state.
+  static bool try_handle_mysql_request_inline(rpc::ObRequest &req);
 private:
   DISALLOW_COPY_AND_ASSIGN(ObMPQuery);
 private:

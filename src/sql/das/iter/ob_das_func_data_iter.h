@@ -89,6 +89,23 @@ public:
     return ret;
   }
 
+  inline int add_uint64_doc_id(const uint64_t doc_id_val)
+  {
+    int ret = OB_SUCCESS;
+    ObDatum d;
+    d.set_uint(doc_id_val);
+    ObDocIdExt doc_id;
+    if (OB_FAIL(doc_id.from_datum(d))) {
+    } else if (OB_FAIL(add_doc_id(doc_id))) {
+    }
+    return ret;
+  }
+
+  inline int reserve_doc_ids(const int64_t count)
+  {
+    return doc_ids_.reserve(count);
+  }
+
   int64_t get_doc_id_count() const
   {
     return doc_ids_.count();
@@ -157,6 +174,7 @@ private:
   ObSEArray<std::pair<ObDocIdExt, int>, 4> doc_ids_;
   int64_t read_count_;
   bool start_table_scan_;
+  bool doc_id_is_uint64_;
 };
 
 } // end namespace sql

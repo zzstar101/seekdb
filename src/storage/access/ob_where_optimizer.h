@@ -69,6 +69,8 @@ private:
   int analyze_impl(sql::ObPushdownFilterExecutor &filter, bool &reordered);
   void collect_filter_info(sql::ObPushdownFilterExecutor &filter, ObFilterCondition &filter_condition);
   void judge_filter_whether_enable_reorder(sql::ObPushdownFilterExecutor *filter);
+  static int get_static_and_child_tier(const sql::ObPushdownFilterExecutor *child);
+  static void static_reorder_and_filters(sql::ObPushdownFilterExecutor *filter);
 
 private:
   const ObTableIterParam *iter_param_;

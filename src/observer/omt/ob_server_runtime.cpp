@@ -592,6 +592,7 @@ int ObServerRuntime::recv_request(ObRequest &req)
   // two can never drift apart (and expansion does not re-derive request
   // internals).
   bool is_high_prio = false;
+  bool need_emergency_expand = false;
   if (has_stopped()) {
     ret = OB_SERVER_RUNTIME_NOT_READY;
     LOG_WARN("receive request but runtime has already stopped", K(ret), K(id()));
@@ -605,8 +606,9 @@ int ObServerRuntime::recv_request(ObRequest &req)
         }
         // Keep authentication ahead of normal SQL regardless of whether the
         // client uses TCP, a Unix domain socket, or a Windows named pipe.
-        is_high_prio = req.is_retry_on_lock() || req.is_auth_request();
-        if (OB_FAIL(req_queue_.push(&req, is_high_prio ? RQ_HIGH : RQ_NORMAL, true))) {
+        need_emergency_expand = req.is_retry_on_lock();
+        is_high_prio = need_emergency_expand || req.is_auth_request();
+        if (OB_FAIL(req_queue_.push(&req, is_high_prio ? RQ_HIGH : RQ_NORMAL, false))) {
         }
         break;
       }
@@ -614,13 +616,13 @@ int ObServerRuntime::recv_request(ObRequest &req)
       {
         ATOMIC_INC(&recv_task_cnt_);
         is_high_prio = true;
-        if (OB_FAIL(req_queue_.push(&req, RQ_HIGH, true))) {
+        if (OB_FAIL(req_queue_.push(&req, RQ_HIGH, false))) {
         }
         break;
       }
       case ObRequest::OB_SQL_TASK: {
         is_high_prio = false;
-        if (OB_FAIL(req_queue_.push(&req, RQ_NORMAL, true))) {
+        if (OB_FAIL(req_queue_.push(&req, RQ_NORMAL, false))) {
         }
         break;
       }
@@ -634,16 +636,19 @@ int ObServerRuntime::recv_request(ObRequest &req)
 
   if (OB_SUCC(ret)) {
     EVENT_INC(REQUEST_ENQUEUE_COUNT);
-    // Expand from foreground when no worker is inside the queue pop. This uses
-    // idle_cnt_, the designed pool signal maintained by pop_with_idle() while a
-    // worker waits for work: zero means the request just enqueued has no waiter,
-    // so a worker is spawned on the spot. Regular requests stay bounded by
-    // min_worker_cnt; high-priority requests (in-process sync callbacks) jump
-    // straight to max_worker_cnt. Spawned workers are reused by subsequent
-    // requests and idle out through the normal 10s keep-alive shrink, so no
-    // threads are permanently reserved.
+    // Expand from foreground when no worker is inside the queue pop. Regular
+    // requests stay bounded by min_worker_cnt; routine auth/disconnect high-prio
+    // tasks use a bounded reserve above min_worker_cnt so short-connection bursts
+    // do not oversubscribe the host to max_worker_cnt (150+ threads); only lock
+    // retries (and the 3s stall rescue in timeup()) jump straight to max_worker_cnt.
     if (idle_count() == 0) {
-      try_expand_one(is_high_prio ? max_worker_cnt() : min_worker_cnt());
+      const int64_t high_prio_cap = std::min(
+          max_worker_cnt(),
+          std::max(min_worker_cnt() + 8, static_cast<int64_t>(48L)));
+      const int64_t expand_limit =
+          need_emergency_expand ? max_worker_cnt()
+                                : (is_high_prio ? high_prio_cap : min_worker_cnt());
+      try_expand_one(expand_limit);
     }
   }
 

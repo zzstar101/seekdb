@@ -45,6 +45,7 @@ public:
     provider_.store(provider, std::memory_order_release);
   }
   int get_number(int64_t &gts);
+  int get_read_only_number(int64_t &gts);
   void get_virtual_info(int64_t &ts_value);
 
 private:

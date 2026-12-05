@@ -482,7 +482,25 @@ pub mod ffi {
         fn object_keys_at_path(self: &Query, path: &Path) -> BinaryResult;
         fn contains(self: &Query, candidate: &Query) -> BoolResult;
         fn contains_at_path(self: &Query, candidate: &Query, path: &Path) -> BoolResult;
+        fn query_is_scalar_string(self: &Query) -> bool;
+        fn query_binary_bytes(self: &Query) -> &[u8];
         fn binary_contains_query(target_bin: &[u8], candidate: &Query) -> BoolResult;
+        fn binary_contains_query_batch(
+            targets_buf: &[u8],
+            offsets: &[u32],
+            lengths: &[u32],
+            candidate: &Query,
+            out_results: &mut [u8],
+        ) -> BoolResult;
+        fn binary_contains_any_string_batch(
+            targets_buf: &[u8],
+            offsets: &[u32],
+            lengths: &[u32],
+            cand_buf: &[u8],
+            cand_offsets: &[u32],
+            cand_lengths: &[u32],
+            out_results: &mut [u8],
+        ) -> BoolResult;
         fn overlaps(self: &Query, other: &Query) -> BoolResult;
         fn member_of(self: &Query, target: &Query) -> BoolResult;
         fn search(self: &Query, target: &[u8], escape: u32, first_only: bool) -> BinaryResult;
@@ -522,6 +540,231 @@ fn binary_contains_query(target_bin: &[u8], candidate: &Query) -> ffi::BoolResul
         },
         Err(error) => Err((error.0, error.1, 0)),
     })
+}
+
+fn binary_contains_query_batch(
+    targets_buf: &[u8],
+    offsets: &[u32],
+    lengths: &[u32],
+    candidate: &Query,
+    out_results: &mut [u8],
+) -> ffi::BoolResult {
+    let count = offsets.len();
+    if count != lengths.len() || count != out_results.len() {
+        return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+    }
+    let candidate_query = match &candidate.state {
+        Ok(q) => q,
+        Err(error) => return bool_result(Err((error.0, error.1, 0))),
+    };
+    let candidate_val = match candidate_query.document.root() {
+        Ok(v) => v,
+        Err(error) => {
+            return bool_result(Err((
+                ffi::Status::InvalidBinary,
+                error.byte_offset as u64,
+                0,
+            )));
+        }
+    };
+    let cand_kind = match candidate_val.json_type() {
+        Ok(k) => k,
+        Err(error) => {
+            return bool_result(Err((
+                ffi::Status::InvalidBinary,
+                error.byte_offset as u64,
+                0,
+            )));
+        }
+    };
+    let cand_bytes = if cand_kind.is_string() {
+        match candidate_val.string_bytes() {
+            Ok(b) => Some(b),
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    for ((&off, &len), out) in offsets
+        .iter()
+        .zip(lengths.iter())
+        .zip(out_results.iter_mut())
+    {
+        let start = off as usize;
+        let len = len as usize;
+        let Some(end) = start.checked_add(len) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let Some(slice) = targets_buf.get(start..end) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let target_doc = match crate::BinaryDocument::new(slice) {
+            Ok(d) => d,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        let target_val = match target_doc.root() {
+            Ok(v) => v,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        match crate::compare::contains_with_preparsed(
+            target_val,
+            candidate_val,
+            cand_kind,
+            cand_bytes,
+            &mut compare_database_temporal,
+        ) {
+            Ok(matched) => *out = u8::from(matched),
+            Err(error) => return bool_result(Err(order_error(error))),
+        }
+    }
+    bool_result(Ok(Some(true)))
+}
+
+fn binary_contains_any_string_batch(
+    targets_buf: &[u8],
+    offsets: &[u32],
+    lengths: &[u32],
+    cand_buf: &[u8],
+    cand_offsets: &[u32],
+    cand_lengths: &[u32],
+    out_results: &mut [u8],
+) -> ffi::BoolResult {
+    let count = offsets.len();
+    let cand_cnt = cand_offsets.len();
+    if count != lengths.len() || count != out_results.len() || cand_cnt != cand_lengths.len() {
+        return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+    }
+    if cand_cnt == 0 {
+        out_results.fill(0);
+        return bool_result(Ok(Some(true)));
+    }
+
+    let mut cand_docs = Vec::with_capacity(cand_cnt);
+    for (&off, &len) in cand_offsets.iter().zip(cand_lengths.iter()) {
+        let start = off as usize;
+        let len = len as usize;
+        let Some(end) = start.checked_add(len) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let Some(slice) = cand_buf.get(start..end) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let doc = match crate::BinaryDocument::new(slice) {
+            Ok(d) => d,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        cand_docs.push(doc);
+    }
+
+    let mut cand_vals = Vec::with_capacity(cand_cnt);
+    let mut cand_bytes = Vec::with_capacity(cand_cnt);
+    for doc in &cand_docs {
+        let val = match doc.root() {
+            Ok(v) => v,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        let kind = match val.json_type() {
+            Ok(k) => k,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        if kind != crate::JsonType::String {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        }
+        let bytes = match val.string_bytes() {
+            Ok(b) => b,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        cand_vals.push(val);
+        cand_bytes.push(bytes);
+    }
+
+    for ((&off, &len), out) in offsets
+        .iter()
+        .zip(lengths.iter())
+        .zip(out_results.iter_mut())
+    {
+        let start = off as usize;
+        let len = len as usize;
+        let Some(end) = start.checked_add(len) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let Some(slice) = targets_buf.get(start..end) else {
+            return bool_result(Err((ffi::Status::InvalidBinary, 0, 0)));
+        };
+        let target_doc = match crate::BinaryDocument::new(slice) {
+            Ok(d) => d,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        let target_val = match target_doc.root() {
+            Ok(v) => v,
+            Err(error) => {
+                return bool_result(Err((
+                    ffi::Status::InvalidBinary,
+                    error.byte_offset as u64,
+                    0,
+                )));
+            }
+        };
+        match crate::compare::contains_any_string_with(
+            target_val,
+            &cand_vals,
+            &cand_bytes,
+            &mut compare_database_temporal,
+        ) {
+            Ok(matched) => *out = u8::from(matched),
+            Err(error) => return bool_result(Err(order_error(error))),
+        }
+    }
+    bool_result(Ok(Some(true)))
 }
 
 fn parse_value(input: &[u8], text: bool, max_depth: u32) -> Box<ValueParseResult> {
@@ -598,6 +841,23 @@ impl Query {
         match &self.state {
             Ok(_) => 0,
             Err((_, offset)) => *offset,
+        }
+    }
+
+    fn query_is_scalar_string(&self) -> bool {
+        let Ok(query) = &self.state else {
+            return false;
+        };
+        let Ok(root) = query.document.root() else {
+            return false;
+        };
+        matches!(root.json_type(), Ok(crate::JsonType::String))
+    }
+
+    fn query_binary_bytes(&self) -> &[u8] {
+        match &self.state {
+            Ok(query) => query.document.as_bytes(),
+            Err(_) => &[],
         }
     }
 

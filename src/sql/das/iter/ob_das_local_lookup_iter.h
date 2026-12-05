@@ -55,12 +55,29 @@ public:
       lookup_tablet_id_(),
       trans_desc_(nullptr),
       snapshot_(nullptr),
-      is_first_lookup_(true)
+      is_first_lookup_(true),
+      skip_lookup_filters_when_prefilter_(false),
+      applied_skip_lookup_filters_(false),
+      vid_rowkey_cache_enabled_(false),
+      vid_rowkey_cache_batch_ok_(false),
+      vid_rowkey_cache_hnsw_iter_(nullptr),
+      vid_rowkey_main_rk_cnt_(0),
+      cached_vids_(),
+      cached_rks_(),
+      cached_rk_cursor_(0)
   {}
   virtual ~ObDASLocalLookupIter() {}
 
   storage::ObTableScanParam &get_lookup_param() { return lookup_param_; }
   void set_tablet_id(const ObTabletID &tablet_id) { lookup_tablet_id_ = tablet_id; }
+  void set_skip_lookup_filters_when_prefilter(bool skip) { skip_lookup_filters_when_prefilter_ = skip; }
+  void enable_vid_rowkey_cache(const ObDASHNSWScanIter *hnsw_iter, const int64_t main_rk_cnt)
+  {
+    vid_rowkey_cache_enabled_ = (nullptr != hnsw_iter && main_rk_cnt > 0);
+    vid_rowkey_cache_batch_ok_ = vid_rowkey_cache_enabled_;
+    vid_rowkey_cache_hnsw_iter_ = hnsw_iter;
+    vid_rowkey_main_rk_cnt_ = main_rk_cnt;
+  }
   int init_scan_param(storage::ObTableScanParam &param, const ObDASScanCtDef *ctdef, ObDASScanRtDef *rtdef);
 
 protected:
@@ -75,6 +92,9 @@ protected:
   virtual int add_rowkeys(int64_t count) override;
   virtual int do_index_lookup() override;
   virtual int check_index_lookup() override;
+  virtual int try_vid_cache_lookup(bool &cache_hit) override;
+  virtual int get_next_vid_cache_row() override;
+  virtual int get_next_vid_cache_rows(int64_t &count, int64_t capacity) override;
 protected:
   int init_rowkey_exprs_for_compat();
 
@@ -86,6 +106,15 @@ protected:
   transaction::ObTxDesc *trans_desc_;
   transaction::ObTxReadSnapshot *snapshot_;
   bool is_first_lookup_;
+  bool skip_lookup_filters_when_prefilter_;
+  bool applied_skip_lookup_filters_;
+  bool vid_rowkey_cache_enabled_;
+  bool vid_rowkey_cache_batch_ok_;
+  const ObDASHNSWScanIter *vid_rowkey_cache_hnsw_iter_;
+  int64_t vid_rowkey_main_rk_cnt_;
+  ObSEArray<int64_t, 64> cached_vids_;
+  ObSEArray<common::ObRowkey *, 64> cached_rks_;
+  int64_t cached_rk_cursor_;
 };
 
 }  // namespace sql

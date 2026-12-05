@@ -33,19 +33,16 @@ public:
   ~SimpleCond() {}
 
   void init(int32_t event_no) { event_no_ = event_no; }
-  uint32_t get_key() { return ATOMIC_LOAD(&futex_.uval()); }
+  uint32_t get_key() { return __atomic_load_n(&futex_.uval(), __ATOMIC_SEQ_CST); }
+  bool has_waiters() const { return __atomic_load_n(&n_waiters_, __ATOMIC_SEQ_CST) > 0; }
   int wait(uint32_t key, int64_t timeout) {
     int ret = OB_SUCCESS;
     if (timeout > 0 && get_key() == key) {
-      if (ObWaitEventIds::DEFAULT_COND_WAIT != event_no_) {
-        ATOMIC_FAA(&n_waiters_, 1);
+      __atomic_fetch_add(&n_waiters_, 1, __ATOMIC_SEQ_CST);
+      if (get_key() == key) {
         ret = futex_.wait(key, timeout);
-        ATOMIC_FAA(&n_waiters_, -1);
-      } else {
-        ATOMIC_FAA(&n_waiters_, 1);
-        ret = futex_.wait(key, timeout);
-        ATOMIC_FAA(&n_waiters_, -1);
       }
+      __atomic_fetch_sub(&n_waiters_, 1, __ATOMIC_SEQ_CST);
     }
 
     return ret;
@@ -53,8 +50,8 @@ public:
 
   uint32_t signal(uint32_t limit = 1) {
     uint32_t n2wakeup = 0;
-    ATOMIC_FAA(&futex_.uval(), 1);
-    if (ATOMIC_LOAD(&n_waiters_) > 0) {
+    __atomic_fetch_add(&futex_.uval(), 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&n_waiters_, __ATOMIC_SEQ_CST) > 0) {
       n2wakeup = (uint32_t)futex_.wake(limit);
     }
     return n2wakeup;
@@ -112,7 +109,9 @@ public:
   uint32_t fetch() {
     int64_t sum = 0;
     for(int i = 0; i < CPU_COUNT; i++) {
-      sum += ATOMIC_TAS(&count_[i].count_, 0);
+      if (ATOMIC_LOAD(&count_[i].count_) != 0) {
+        sum += ATOMIC_TAS(&count_[i].count_, 0);
+      }
     }
     return (uint32_t)std::min(sum, static_cast<int64_t>(65536));
   }
@@ -135,22 +134,34 @@ public:
   typedef SCondReadyFlag Lock;
   typedef SCondCounter Counter;
   typedef SCondSimpleIdGen IdGen;
-  enum { CPU_COUNT = OB_MAX_CPU_NUM, COND_COUNT = CPU_COUNT, LOOP_LIMIT = 8 };
+  enum {
+    CPU_COUNT = OB_MAX_CPU_NUM,
+    COND_COUNT = CPU_COUNT,
+    MASK_WORDS = (COND_COUNT + 63) / 64,
+    LOOP_LIMIT = 8
+  };
+  SCondTemp() {
+    for (int p = 0; p < PRIO; ++p) {
+      for (int w = 0; w < MASK_WORDS; ++w) {
+        prepared_mask_[p][w] = 0;
+      }
+    }
+  }
   void signal(uint32_t x = 1, int prio=0, bool fixed_wakeup_order = false) {
-    uint32_t icpu_id = 0;
+    uint32_t icpu_id = id_gen_.get();
     if (fixed_wakeup_order == false) {
-      icpu_id = id_gen_.get();
       for (int p = PRIO-1; p >= prio && x > 0; p--) {
-        x -= conds_[icpu_id % COND_COUNT][p].signal(x);
+        const uint32_t woken = conds_[icpu_id % COND_COUNT][p].signal(x);
+        x = woken >= x ? 0 : (x - woken);
       }
     }
     if (x > 0) {
-      if (fixed_wakeup_order == false) {
-        n2wakeup_.add(x, icpu_id);
-      }
+      n2wakeup_.add(x, icpu_id);
       int64_t loop_cnt = 0;
-      while(loop_cnt < LOOP_LIMIT) {
+      bool locked = false;
+      while (loop_cnt < LOOP_LIMIT) {
         if (lock_.trylock()) {
+          locked = true;
           do_wakeup(fixed_wakeup_order);
           lock_.unlock();
           break;
@@ -159,7 +170,7 @@ public:
           loop_cnt++;
         }
       }
-      if (loop_cnt > LOOP_LIMIT) {
+      if (!locked) {
         do_wakeup(fixed_wakeup_order);
       }
     }
@@ -182,33 +193,78 @@ protected:
     } else {
       id = (id_gen_.next() % COND_COUNT);
     }
+    const int word = static_cast<int>(id >> 6);
+    const uint64_t bit = 1ULL << (id & 63);
+    if ((__atomic_load_n(&prepared_mask_[prio][word], __ATOMIC_ACQUIRE) & bit) == 0) {
+      __atomic_fetch_or(&prepared_mask_[prio][word], bit, __ATOMIC_SEQ_CST);
+    }
     return conds_[id][prio].get_key();
   }
   int wait(uint32_t id, uint32_t key, int64_t timeout) {
     return conds_[((uint16_t)id) % COND_COUNT][id >> 16].wait(key, timeout);
   }
 private:
+  static inline int ctz64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#else
+    int c = 0;
+    while ((v & 1ULL) == 0) {
+      v >>= 1;
+      ++c;
+    }
+    return c;
+#endif
+  }
   static uint64_t& get_wait_key() {
     RLOCAL(uint64_t, key);
     return key;
   }
   void do_wakeup(bool fixed_wakeup_order = false) {
-    uint32_t n2wakeup = 0;
-    if (fixed_wakeup_order == false) {
-      //for (int p = PRIO - 1; p >= 0; p--) {
-        n2wakeup = n2wakeup_.fetch();
-        //    }
-    } else {
-      n2wakeup = 1;
+    UNUSED(fixed_wakeup_order);
+    uint32_t n2wakeup = n2wakeup_.fetch();
+    if (0 == n2wakeup) {
+      return;
     }
+    uint64_t masks[PRIO][MASK_WORDS];
+    // Pass 1: wake slots with confirmed sleeping waiters without dirtying
+    // futex words on empty slots.
+    for (int p = PRIO - 1; p >= 0; p--) {
+      for (int w = 0; w < MASK_WORDS; w++) {
+        uint64_t mask = __atomic_load_n(&prepared_mask_[p][w], __ATOMIC_SEQ_CST);
+        masks[p][w] = mask;
+        while (n2wakeup > 0 && mask != 0) {
+          const int bit = ctz64(mask);
+          mask &= (mask - 1);
+          const int idx = (w << 6) + bit;
+          if (idx < COND_COUNT && conds_[idx][p].has_waiters()) {
+            const uint32_t woken = conds_[idx][p].signal(n2wakeup);
+            n2wakeup = woken >= n2wakeup ? 0 : (n2wakeup - woken);
+          }
+        }
+      }
+    }
+    // Pass 2 (Dekker safety): if no sleeping waiter was woken in Pass 1, bump
+    // futex keys on active prepared slots so any worker between prepare() and
+    // wait() observes a key change and retries pop without sleeping.
     for (int p = PRIO - 1; n2wakeup > 0 && p >= 0; p--) {
-      for(int i = 0; n2wakeup > 0 && i < COND_COUNT; i++) {
-        n2wakeup -= conds_[i][p].signal(n2wakeup);
+      for (int w = 0; n2wakeup > 0 && w < MASK_WORDS; w++) {
+        uint64_t mask = masks[p][w];
+        while (n2wakeup > 0 && mask != 0) {
+          const int bit = ctz64(mask);
+          mask &= (mask - 1);
+          const int idx = (w << 6) + bit;
+          if (idx < COND_COUNT) {
+            const uint32_t woken = conds_[idx][p].signal(n2wakeup);
+            n2wakeup = woken >= n2wakeup ? 0 : (n2wakeup - woken);
+          }
+        }
       }
     }
   }
 private:
   Lock lock_ CACHE_ALIGNED;
+  uint64_t prepared_mask_[PRIO][MASK_WORDS];
   CondPerCpu conds_[COND_COUNT][PRIO];
   Counter n2wakeup_;
   IdGen id_gen_;

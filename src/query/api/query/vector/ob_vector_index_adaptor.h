@@ -41,6 +41,10 @@ namespace storage
 {
 class ObTableScanParam;
 }
+namespace transaction
+{
+class ObTxDesc;
+}
 namespace share
 {
 struct ObPluginVectorIndexTaskCtx;
@@ -205,10 +209,21 @@ public:
     type_ = FilterType::ROARING_BITMAP;
     roaring_bitmap_ = bitmap;
   }
+  void set_borrowed_flat_bitset(uint8_t *bitmap, uint64_t base, uint64_t capacity, uint64_t valid_cnt) {
+    type_ = FilterType::BYTE_ARRAY;
+    bitmap_ = bitmap;
+    base_ = base;
+    capacity_ = capacity;
+    valid_cnt_ = valid_cnt;
+    allocator_ = nullptr;
+  }
   bool is_empty() {
-    return type_ == FilterType::ROARING_BITMAP &&
-           OB_NOT_NULL(roaring_bitmap_) &&
-           (roaring64_bitmap_get_cardinality(roaring_bitmap_) == 0);
+    if (type_ == FilterType::ROARING_BITMAP) {
+      return OB_NOT_NULL(roaring_bitmap_) && (roaring64_bitmap_get_cardinality(roaring_bitmap_) == 0);
+    } else if (type_ == FilterType::BYTE_ARRAY) {
+      return valid_cnt_ == 0;
+    }
+    return false;
   }
   TO_STRING_KV(K_(type), K_(capacity), K_(base), K_(valid_cnt), KP_(allocator), KP_(bitmap));
 private:
@@ -256,6 +271,48 @@ private:
   constexpr static int64_t MEM_PTR_HEAD_SIZE = sizeof(int64_t);
 };
 
+struct ObMergedFilterSnapshot
+{
+  static constexpr uint64_t MAX_FLAT_BITSET_BITS = 8ULL * 1024ULL * 1024ULL; // 1 MB cap per bitset
+  int64_t ref_cnt_;
+  uint64_t ls_id_;
+  SCN max_commit_scn_;
+  uint64_t pair_tablet_sig_;
+  uint64_t delta_dml_seq_;
+  uint64_t vbitmap_version_;
+  uint64_t insert_cardinality_;
+  uint64_t delete_cardinality_;
+  roaring::api::roaring64_bitmap_t *insert_bitmap_;
+  roaring::api::roaring64_bitmap_t *delete_bitmap_;
+  uint8_t *ins_flat_bits_;
+  uint64_t ins_flat_base_;
+  uint64_t ins_flat_cap_;
+  uint8_t *del_flat_bits_;
+  uint64_t del_flat_base_;
+  uint64_t del_flat_cap_;
+
+  ObMergedFilterSnapshot()
+    : ref_cnt_(1),
+      ls_id_(0),
+      max_commit_scn_(SCN::min_scn()),
+      pair_tablet_sig_(0),
+      delta_dml_seq_(0),
+      vbitmap_version_(0),
+      insert_cardinality_(0),
+      delete_cardinality_(0),
+      insert_bitmap_(nullptr),
+      delete_bitmap_(nullptr),
+      ins_flat_bits_(nullptr),
+      ins_flat_base_(0),
+      ins_flat_cap_(0),
+      del_flat_bits_(nullptr),
+      del_flat_base_(0),
+      del_flat_cap_(0) {}
+
+  void inc_ref() { ATOMIC_AAF(&ref_cnt_, 1); }
+  void dec_ref_and_release();
+};
+
 class ObVectorQueryAdaptorResultContext {
 public:
   friend class ObPluginVectorIndexAdaptor;
@@ -268,6 +325,7 @@ public:
       incr_iter_ctx_(nullptr),
       snap_iter_ctx_(nullptr),
       bitmaps_(nullptr),
+      merged_snap_(nullptr),
       bitmap_view_ready_(false),
       pre_filter_(nullptr),
       vec_data_(),
@@ -328,6 +386,7 @@ private:
   void *incr_iter_ctx_;
   void *snap_iter_ctx_;
   ObVectorIndexRoaringBitMap *bitmaps_;
+  ObMergedFilterSnapshot *merged_snap_;
   bool bitmap_view_ready_; // Query-local index-id view; do not merge newer shared state.
   ObHnswBitmapFilter *pre_filter_;  // pre filter only
   ObVectorParamData vec_data_;
@@ -693,6 +752,27 @@ public:
                                        uint64_t seq_before,
                                        uint64_t sig_before,
                                        SCN max_commit_before);
+  void bump_vbitmap_version() { ATOMIC_AAF(&vbitmap_version_, 1); }
+  int try_acquire_merged_filter_snapshot(ObVectorQueryAdaptorResultContext *ctx,
+                                         SCN query_scn,
+                                         const transaction::ObTxDesc *tx_desc,
+                                         bool &cache_hit);
+  void capture_merged_cache_pre_scan(SCN query_scn,
+                                     const transaction::ObTxDesc *tx_desc,
+                                     bool &eligible,
+                                     uint64_t &dml_seq_before,
+                                     uint64_t &vbit_ver_before,
+                                     uint64_t &pair_sig_before,
+                                     SCN &pair_max_scn_before,
+                                     uint64_t &ls_id_before) const;
+  void try_populate_merged_filter_snapshot(ObVectorQueryAdaptorResultContext *ctx,
+                                           SCN query_scn,
+                                           const transaction::ObTxDesc *tx_desc,
+                                           uint64_t dml_seq_before,
+                                           uint64_t vbit_ver_before,
+                                           uint64_t pair_sig_before,
+                                           SCN pair_max_scn_before,
+                                           uint64_t ls_id_before);
 
   // VSAG ADD
   int insert_rows(blocksstable::ObDatumRow *rows,
@@ -966,8 +1046,8 @@ private:
   uint64_t rowkey_vid_table_id_;
   uint64_t vid_rowkey_table_id_;
 
-  int64_t ref_cnt_;
-  int64_t idle_cnt_; // not merged cnt
+  alignas(64) int64_t ref_cnt_;
+  alignas(64) int64_t idle_cnt_; // not merged cnt
   int64_t mem_check_cnt_;
   bool is_mem_limited_;
   uint64_t *all_vsag_use_mem_;
@@ -990,6 +1070,11 @@ private:
   // for vid opt
   bool is_need_vid_;
   int64_t last_embedding_time_;
+  // Unified Fail-Closed MVCC-exact merged (delta_buf + index_id + vbitmap) snapshot cache.
+  // Lock order: leaf lock — NEVER held across storage I/O, query_lock_, mem_data_rwlock_, or bitmap_rwlock_.
+  TCRWLock merged_snap_rwlock_;
+  ObMergedFilterSnapshot *merged_snap_;
+  alignas(64) uint64_t vbitmap_version_;
 
   constexpr static uint32_t VEC_INDEX_INCR_DATA_SYNC_THRESHOLD = 100;
   constexpr static uint32_t VEC_INDEX_VBITMAP_SYNC_THRESHOLD = 100;

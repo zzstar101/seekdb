@@ -326,8 +326,19 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
   ObSchemaGetterGuard &schema_guard = cached_schema_info.get_schema_guard();
   if (OB_ISNULL(gctx_.schema_service_) || OB_ISNULL(conn)) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(cached_schema_info.refresh_runtime_schema_guard())) {
   } else {
+    int64_t cur_refreshed_ver = OB_INVALID_VERSION;
+    int64_t cached_ver = OB_INVALID_VERSION;
+    const bool guard_fresh =
+        schema_guard.is_inited()
+        && OB_SUCCESS == gctx_.schema_service_->get_runtime_refreshed_schema_version(cur_refreshed_ver)
+        && OB_SUCCESS == schema_guard.get_schema_version(cached_ver)
+        && cur_refreshed_ver == cached_ver
+        && cur_refreshed_ver > OB_CORE_SCHEMA_VERSION;
+    if (!guard_fresh && OB_FAIL(cached_schema_info.refresh_runtime_schema_guard())) {
+    }
+  }
+  if (OB_SUCC(ret)) {
     ObString host_name;
 
     if (OB_SUCC(ret)) {

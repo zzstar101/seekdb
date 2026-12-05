@@ -102,6 +102,15 @@ public:
   static int update_id_service(const ObAllIDMeta &id_meta);
   // Get the value or array of values
   int get_number(const int64_t range, const int64_t base_id, int64_t &start_id, int64_t &end_id);
+  // Lock-free read-only snapshot observation of the highest already-allocated ID
+  // (last_id_ - 1) without advancing last_id_. Returns false whenever callers
+  // must fall back to get_number() (stale clock, uninitialized, or low prealloc).
+  bool try_get_read_only_number(const int64_t base_id, int64_t &read_id) const;
+  bool has_preallocated_id() const
+  {
+    return ATOMIC_LOAD(&last_id_) < ATOMIC_LOAD(&limited_id_)
+        && 0 == ATOMIC_LOAD(&tmp_last_id_);
+  }
   // Ensure the next allocation can succeed without consuming an ID.
   int prepare_next_number(const int64_t base_id);
   // Log processing

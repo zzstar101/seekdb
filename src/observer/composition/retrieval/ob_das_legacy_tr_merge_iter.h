@@ -17,9 +17,12 @@
 #ifndef OB_DAS_LEGACY_TR_MERGE_ITER_H_
 #define OB_DAS_LEGACY_TR_MERGE_ITER_H_
 
+#include <memory>
+#include <vector>
 #include "sql/das/iter/ob_das_iter.h"
 #include "sql/das/ob_das_ir_define.h"
 #include "sql/das/iter/sparse_retrieval/ob_das_tr_merge_iter.h"
+#include "storage/retrieval/ob_fts_tablet_cache.h"
 #include "storage/retrieval/ob_i_sparse_retrieval_iter.h"
 #include "storage/retrieval/ob_text_daat_iter.h"
 #include "storage/retrieval/ob_text_taat_iter.h"
@@ -64,10 +67,13 @@ public:
       const ObDASFTSTabletID &related_tablet_ids)
   {
     int ret = OB_SUCCESS;
-    total_doc_cnt_tablet_id_ = related_tablet_ids.domain_id_idx_tablet_id_;
-    if (inv_idx_tablet_id_.is_valid() && inv_idx_tablet_id_ != related_tablet_ids.inv_idx_tablet_id_) {
+    if ((inv_idx_tablet_id_.is_valid()
+         && inv_idx_tablet_id_ != related_tablet_ids.inv_idx_tablet_id_)
+        || (total_doc_cnt_tablet_id_.is_valid()
+            && total_doc_cnt_tablet_id_ != related_tablet_ids.domain_id_idx_tablet_id_)) {
       inv_idx_tablet_switched_ = true;
     }
+    total_doc_cnt_tablet_id_ = related_tablet_ids.domain_id_idx_tablet_id_;
     inv_idx_tablet_id_ = related_tablet_ids.inv_idx_tablet_id_;
     return ret;
   }
@@ -84,6 +90,7 @@ public:
   int get_query_max_score(double &score) {
     return sparse_retrieval_iter_->get_query_max_score(score);
   }
+  void release_inline_buffers();
 private:
   int init_das_iter_scan_params();
   static int init_das_iter_scan_param(
@@ -108,6 +115,25 @@ private:
   int init_topk_limit();
   int init_block_max_iter_param();
   int init_doc_length_est_param();
+  int ensure_scan_params_inited();
+  int resolve_bm25_stats_cached(
+      const storage::ObTabletQuiescentState &inv_state,
+      const share::SCN &query_scn,
+      int64_t &out_total_doc_cnt,
+      double &out_avg_doc_token_cnt,
+      bool &resolved);
+  int load_token_postings_cached(
+      const int64_t token_idx,
+      const storage::ObTabletQuiescentState &inv_state,
+      const share::SCN &query_scn,
+      std::shared_ptr<const storage::FtsTokenPostingSnapshot> &out_snap,
+      bool &loaded);
+  int try_run_inline_cache_lookup(
+      const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys,
+      const int64_t batch_size,
+      bool &handled);
+  int project_inline_result_row();
+  int project_inline_results_batch(int64_t &count, int64_t capacity);
 private:
   static const int64_t INV_IDX_ROWKEY_COL_CNT = 2;
 private:
@@ -150,6 +176,16 @@ private:
   bool inv_idx_tablet_switched_;
   bool skip_total_doc_cnt_rescan_;
   bool is_inited_;
+  bool scan_params_inited_;
+  bool doc_length_est_param_inited_;
+  bool use_inline_cache_;
+  int64_t inline_batch_size_;
+  int64_t inline_output_pos_;
+  std::vector<uint64_t> inline_doc_ids_;
+  std::vector<double> inline_scores_;
+  std::vector<uint32_t> inline_matched_cnt_;
+  std::vector<uint8_t> child_scan_started_;
+  sql::ObBitVector *inline_skip_;
   DISALLOW_COPY_AND_ASSIGN(ObDASLegacyTRMergeIter);
 };
 

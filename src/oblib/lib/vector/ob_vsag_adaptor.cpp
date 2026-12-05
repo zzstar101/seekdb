@@ -88,25 +88,28 @@ static void adjust_create_index_max_degree(const IndexType index_type, int &max_
 class ObVasgFilter final : public vsag::Filter {
 public:
   ObVasgFilter(float valid_ratio,
-               const std::function<bool(int64_t)> &vid_fallback_func,
-               const std::function<bool(const char *)> &exinfo_fallback_func)
-      : valid_ratio_(valid_ratio), vid_fallback_func_(vid_fallback_func),
-        exinfo_fallback_func_(exinfo_fallback_func){};
+               FilterInterface *bitmap,
+               bool reverse_filter)
+      : valid_ratio_(valid_ratio), bitmap_(bitmap), reverse_filter_(reverse_filter) {}
 
   ~ObVasgFilter() {}
 
-  bool CheckValid(int64_t id) const override { return !vid_fallback_func_(id); }
+  bool CheckValid(int64_t id) const override {
+    const bool t = bitmap_->test(id);
+    return reverse_filter_ ? t : !t;
+  }
 
   bool CheckValid(const char *data) const override {
-    return !exinfo_fallback_func_(data);
+    const bool t = bitmap_->test(data);
+    return reverse_filter_ ? t : !t;
   }
 
   float ValidRatio() const override { return valid_ratio_; }
 
 private:
   float valid_ratio_;
-  std::function<bool(int64_t)> vid_fallback_func_{nullptr};
-  std::function<bool(const char *)> exinfo_fallback_func_{nullptr};
+  FilterInterface *bitmap_;
+  bool reverse_filter_;
 };
 
 class HnswIndexHandler {
@@ -377,31 +380,15 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
                                  float distance_threshold)
 {
   int ret = OB_SUCCESS;
-  std::function<bool(int64_t)> vid_filter = [bitmap, reverse_filter](int64_t id) -> bool {
-    if (!reverse_filter) {
-      return bitmap->test(id);
-    } else {
-      return !(bitmap->test(id));
-    }
-  };
-  std::function<bool(const char *)> exinfo_filter = [bitmap, reverse_filter](const char *data) -> bool {
-    if (!reverse_filter) {
-      return bitmap->test(data);
-    } else {
-      return !(bitmap->test(data));
-    }
-  };
-
-  std::shared_ptr<ObVasgFilter> vsag_filter = std::make_shared<ObVasgFilter>(valid_ratio, vid_filter, exinfo_filter);
+  std::shared_ptr<ObVasgFilter> vsag_filter =
+      (bitmap == nullptr) ? nullptr : std::make_shared<ObVasgFilter>(valid_ratio, bitmap, reverse_filter);
   vsag::Allocator *vsag_allocator = nullptr;
   if (allocator != nullptr) vsag_allocator = static_cast<vsag::Allocator *>(allocator);
   tl::expected<std::shared_ptr<vsag::Dataset>, vsag::Error> result;
   if (index_type_ == IPIVF_TYPE) {
-    result = index_->KnnSearch(query, topk, parameters, bitmap == nullptr ? nullptr : vsag_filter);
+    result = index_->KnnSearch(query, topk, parameters, vsag_filter);
   } else {
-    vsag::SearchParam search_param(false, parameters,
-                                 bitmap == nullptr ? nullptr : vsag_filter,
-                                 vsag_allocator);
+    vsag::SearchParam search_param(false, parameters, vsag_filter, vsag_allocator);
     result = index_->KnnSearch(query, topk, search_param);
   }
   if (result.has_value()) {
@@ -429,27 +416,12 @@ int HnswIndexHandler::knn_search(const vsag::DatasetPtr &query, int64_t topk,
                                  bool is_last_search, void *allocator)
 {
   int ret = OB_SUCCESS;
-  std::function<bool(int64_t)> filter = [bitmap, reverse_filter](int64_t id) -> bool {
-    if (!reverse_filter) {
-      return bitmap->test(id);
-    } else {
-      return !(bitmap->test(id));
-    }
-  };
-  std::function<bool(const char *)> exinfo_filter = [bitmap, reverse_filter](const char *data) -> bool {
-    if (!reverse_filter) {
-      return bitmap->test(data);
-    } else {
-      return !(bitmap->test(data));
-    }
-  };
-
-  std::shared_ptr<ObVasgFilter> vsag_filter = std::make_shared<ObVasgFilter>(valid_ratio, filter, exinfo_filter);
+  std::shared_ptr<ObVasgFilter> vsag_filter =
+      (bitmap == nullptr) ? nullptr : std::make_shared<ObVasgFilter>(valid_ratio, bitmap, reverse_filter);
   vsag::Allocator *vsag_allocator = nullptr;
   if (allocator != nullptr) vsag_allocator = static_cast<vsag::Allocator *>(allocator);
   vsag::IteratorContext *input_iter = static_cast<vsag::IteratorContext *>(iter_ctx);
-  vsag::SearchParam search_param(true, parameters,
-                                 bitmap == nullptr ? nullptr : vsag_filter,
+  vsag::SearchParam search_param(true, parameters, vsag_filter,
                                  vsag_allocator, input_iter, is_last_search);
   tl::expected<std::shared_ptr<vsag::Dataset>, vsag::Error> result = index_->KnnSearch(query, topk, search_param);
   if (result.has_value()) {
@@ -733,34 +705,16 @@ int construct_vsag_search_param(uint8_t create_type,
                                 char *result_param_str)
 {
   int ret = OB_SUCCESS;
-  bool is_hgraph_type = get_is_hgraph_type(create_type);
-  const char *index_type_str = is_hgraph_type ? "hgraph" : "hnsw";
-  int64_t pos = 0;
-  int64_t buff_size = 0;
-  int64_t buf_len = 1024;
-  if (OB_FAIL(databuff_printf(result_param_str, 
-                        buf_len, 
-                        pos, 
-                        "{\"%s\":{", index_type_str))) {
-  } else if (OB_FAIL(databuff_printf(result_param_str, 
-                        buf_len, 
-                        pos, 
-                        "\"ef_search\":%d", int(ef_search)))) {
-  } else if (OB_FAIL(databuff_printf(result_param_str, 
-                        buf_len, 
-                        pos, 
-                        ",\"skip_ratio\":%f", 0.7))) {
-  } else if (is_hgraph_type && OB_FAIL(databuff_printf(result_param_str, 
-                        buf_len, 
-                        pos, 
-                        ",\"use_extra_info_filter\":%s", use_extra_info_filter ? "true" : "false"))) {
-  } else if (OB_FAIL(databuff_printf(result_param_str, 
-                        buf_len, 
-                        pos, 
-                        "}}"))) {
-  }
-  if (OB_SUCC(ret)) {
-    LOG_TRACE("search param", KCSTRING(result_param_str), K(lbt()));
+  const bool is_hgraph_type = get_is_hgraph_type(create_type);
+  const int n = is_hgraph_type
+      ? snprintf(result_param_str, 128,
+                 "{\"hgraph\":{\"ef_search\":%d,\"skip_ratio\":0.7,\"use_extra_info_filter\":%s}}",
+                 static_cast<int>(ef_search), use_extra_info_filter ? "true" : "false")
+      : snprintf(result_param_str, 128,
+                 "{\"hnsw\":{\"ef_search\":%d,\"skip_ratio\":0.7}}",
+                 static_cast<int>(ef_search));
+  if (OB_UNLIKELY(n <= 0 || n >= 128)) {
+    ret = OB_SIZE_OVERFLOW;
   }
   return ret;
 }
@@ -1163,7 +1117,7 @@ int knn_search(VectorIndexPtr &index_handler, float *query_vector,
     FilterInterface *bitmap = static_cast<FilterInterface *>(invalid);
     HnswIndexHandler *hnsw = static_cast<HnswIndexHandler *>(index_handler);
     const IndexType index_type = static_cast<IndexType>(hnsw->get_index_type());
-    char result_param_str[1024]= {0};
+    char result_param_str[128];
     const int64_t EF_SEARCH_LIMIT = 1000L;
     const int64_t AMPLIFICATION_FACTOR = 10;
     if (ef_search > EF_SEARCH_LIMIT) {
@@ -1202,7 +1156,7 @@ int knn_search(VectorIndexPtr &index_handler, float *query_vector,
     FilterInterface *bitmap = static_cast<FilterInterface *>(invalid);
     HnswIndexHandler *hnsw = static_cast<HnswIndexHandler *>(index_handler);
     const IndexType index_type = static_cast<IndexType>(hnsw->get_index_type());
-    char result_param_str[1024]= {0};
+    char result_param_str[128];
     const int64_t EF_SEARCH_LIMIT = 1000L;
     const int64_t AMPLIFICATION_FACTOR = 10;
     if (ef_search > EF_SEARCH_LIMIT) {

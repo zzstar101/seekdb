@@ -137,9 +137,17 @@ OB_INLINE static int cosine_calculate_simd4_avx128(const float *a, const float *
   __m128 sum_v1 = _mm_set1_ps(0);
   __m128 sum_v2 = _mm_set1_ps(0);
   for (int64_t i = 0; i < dim; i += batch) {
-    vsum = _mm_add_ps(vsum, _mm_mul_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(b + i)));
-    sum_v1 = _mm_add_ps(sum_v1, _mm_mul_ps(_mm_loadu_ps(a + i), _mm_loadu_ps(a + i)));
-    sum_v2 = _mm_add_ps(sum_v2, _mm_mul_ps(_mm_loadu_ps(b + i), _mm_loadu_ps(b + i)));
+    __m128 va = _mm_loadu_ps(a + i);
+    __m128 vb = _mm_loadu_ps(b + i);
+#if defined(__FMA__)
+    vsum = _mm_fmadd_ps(va, vb, vsum);
+    sum_v1 = _mm_fmadd_ps(va, va, sum_v1);
+    sum_v2 = _mm_fmadd_ps(vb, vb, sum_v2);
+#else
+    vsum = _mm_add_ps(vsum, _mm_mul_ps(va, vb));
+    sum_v1 = _mm_add_ps(sum_v1, _mm_mul_ps(va, va));
+    sum_v2 = _mm_add_ps(sum_v2, _mm_mul_ps(vb, vb));
+#endif
   }
 
   float sum[4] CACHE_ALIGNED;
@@ -197,13 +205,15 @@ OB_INLINE static int cosine_similarity_avx128(const float *a, const float *b, co
   double abs_dist_a = 0;
   double abs_dist_b = 0;
   similarity = 0;
-  if (4 < len) {
+  if (4 <= len) {
     if (OB_FAIL(cosine_calculate_simd4_avx128_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
     }
   } else if (OB_FAIL(cosine_calculate_normal(a, b, len, ip, abs_dist_a, abs_dist_b))) {
   }
 
   if (OB_FAIL(ret)) {
+  } else if (OB_UNLIKELY(0 != ::isinf(ip) || 0 != ::isinf(abs_dist_a) || 0 != ::isinf(abs_dist_b))) {
+    ret = OB_NUMERIC_OVERFLOW;
   } else if (0 == abs_dist_a || 0 == abs_dist_b) {
     ret = OB_ERR_NULL_VALUE;
   } else {
@@ -228,9 +238,17 @@ OB_INLINE static int cosine_calculate_simd8_avx256(const float *a, const float *
   __m256 sum_v1 = _mm256_set1_ps(0);
   __m256 sum_v2 = _mm256_set1_ps(0);
   for (int64_t i = 0; i < dim; i += batch) {
-    vsum = _mm256_add_ps(vsum, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
-    sum_v1 = _mm256_add_ps(sum_v1, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(a + i)));
-    sum_v2 = _mm256_add_ps(sum_v2, _mm256_mul_ps(_mm256_loadu_ps(b + i), _mm256_loadu_ps(b + i)));
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = _mm256_loadu_ps(b + i);
+#if defined(__FMA__)
+    vsum = _mm256_fmadd_ps(va, vb, vsum);
+    sum_v1 = _mm256_fmadd_ps(va, va, sum_v1);
+    sum_v2 = _mm256_fmadd_ps(vb, vb, sum_v2);
+#else
+    vsum = _mm256_add_ps(vsum, _mm256_mul_ps(va, vb));
+    sum_v1 = _mm256_add_ps(sum_v1, _mm256_mul_ps(va, va));
+    sum_v2 = _mm256_add_ps(sum_v2, _mm256_mul_ps(vb, vb));
+#endif
   }
   float sum[8] CACHE_ALIGNED;
   _mm256_store_ps(sum, vsum);
@@ -271,11 +289,11 @@ OB_INLINE static int cosine_similarity_avx256(const float *a, const float *b, co
   double abs_dist_a = 0;
   double abs_dist_b = 0;
   similarity = 0;
-  if (8 < len) {
+  if (8 <= len) {
     if (OB_FAIL(cosine_calculate_simd8_avx256_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
       LIB_LOG(WARN, "failed to cal cosine", K(ret), K(ip));
     }
-  } else if (4 < len) {
+  } else if (4 <= len) {
     if (OB_FAIL(cosine_calculate_simd4_avx128_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
       LIB_LOG(WARN, "failed to cal cosine", K(ret), K(ip));
     }
@@ -286,6 +304,8 @@ OB_INLINE static int cosine_similarity_avx256(const float *a, const float *b, co
   }
 
   if (OB_FAIL(ret)) {
+  } else if (OB_UNLIKELY(0 != ::isinf(ip) || 0 != ::isinf(abs_dist_a) || 0 != ::isinf(abs_dist_b))) {
+    ret = OB_NUMERIC_OVERFLOW;
   } else if (0 == abs_dist_a || 0 == abs_dist_b) {
     ret = OB_ERR_NULL_VALUE;
   } else {
@@ -356,15 +376,15 @@ OB_INLINE static int cosine_similarity_avx512(const float *a, const float *b, co
   double abs_dist_a = 0;
   double abs_dist_b = 0;
   similarity = 0;
-  if (16 < len) {
+  if (16 <= len) {
     if (OB_FAIL(cosine_calculate_simd16_avx512_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
       LIB_LOG(WARN, "failed to cal cosine", K(ret), K(ip));
     }
-  } else if (8 < len) {
+  } else if (8 <= len) {
     if (OB_FAIL(cosine_calculate_simd8_avx256_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
       LIB_LOG(WARN, "failed to cal cosine", K(ret), K(ip));
     }
-  } else if (4 < len) {
+  } else if (4 <= len) {
     if (OB_FAIL(cosine_calculate_simd4_avx128_extra(a, b, len, ip, abs_dist_a, abs_dist_b))) {
       LIB_LOG(WARN, "failed to cal cosine", K(ret), K(ip));
     }
@@ -375,6 +395,8 @@ OB_INLINE static int cosine_similarity_avx512(const float *a, const float *b, co
   }
 
   if (OB_FAIL(ret)) {
+  } else if (OB_UNLIKELY(0 != ::isinf(ip) || 0 != ::isinf(abs_dist_a) || 0 != ::isinf(abs_dist_b))) {
+    ret = OB_NUMERIC_OVERFLOW;
   } else if (0 == abs_dist_a || 0 == abs_dist_b) {
     ret = OB_ERR_NULL_VALUE;
   } else {
