@@ -484,10 +484,19 @@ int ObMPBase::update_charset_sys_vars(ObSMConnection &conn, ObSQLSessionInfo &se
   int ret = OB_SUCCESS;
   int64_t cs_type = conn.client_cs_type_;
   if (ObCharset::is_valid_collation(cs_type)) {
-    if (OB_FAIL(sess_info.update_sys_variable(SYS_VAR_CHARACTER_SET_CLIENT, cs_type))) {
-    } else if (OB_FAIL(sess_info.update_sys_variable(SYS_VAR_CHARACTER_SET_RESULTS, cs_type))) {
-    } else if (OB_FAIL(sess_info.update_sys_variable(SYS_VAR_CHARACTER_SET_CONNECTION, cs_type))) {
-    } else if (OB_FAIL(sess_info.update_sys_variable(SYS_VAR_COLLATION_CONNECTION, cs_type))) {
+    const bool track = sess_info.is_track_session_info();
+    auto update_if_changed = [&](ObSysVarClassType var_id) -> int {
+      int64_t cur_val = 0;
+      if (!track && OB_SUCCESS == sess_info.get_sys_variable(var_id, cur_val)
+          && cur_val == cs_type) {
+        return OB_SUCCESS;
+      }
+      return sess_info.update_sys_variable(var_id, cs_type);
+    };
+    if (OB_FAIL(update_if_changed(SYS_VAR_CHARACTER_SET_CLIENT))) {
+    } else if (OB_FAIL(update_if_changed(SYS_VAR_CHARACTER_SET_RESULTS))) {
+    } else if (OB_FAIL(update_if_changed(SYS_VAR_CHARACTER_SET_CONNECTION))) {
+    } else if (OB_FAIL(update_if_changed(SYS_VAR_COLLATION_CONNECTION))) {
     }
   }
   return ret;

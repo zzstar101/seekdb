@@ -16,16 +16,68 @@
 
 #define USING_LOG_PREFIX SQL_DAS
 #include "observer/composition/retrieval/ob_das_legacy_tr_merge_iter.h"
+#include "share/rc/ob_server_runtime.h"
 #include "sql/das/iter/ob_das_scan_iter.h"
 #include "sql/das/iter/ob_das_text_retrieval_eval_node.h"
 #include "sql/das/iter/sparse_retrieval/ob_das_text_retrieval_engine.h"
 #include "sql/das/ob_das_ir_define.h"
+#include "storage/access/ob_table_scan_range.h"
+#include "storage/ob_storage_struct.h"
+#include "storage/tx_storage/ob_access_service.h"
 
 namespace oceanbase
 {
 using namespace share;
 namespace sql
 {
+
+namespace
+{
+constexpr int64_t FTS_COALESCE_MIN_BATCH_SIZE = 32;
+constexpr int64_t FTS_COALESCE_MAX_DF_RATIO = 6;
+
+int estimate_inv_token_doc_cnt(const ObTableScanParam &agg_param, int64_t &est_df)
+{
+  int ret = OB_SUCCESS;
+  est_df = -1;
+  int64_t logical_row_cnt = 0;
+  int64_t physical_row_cnt = 0;
+  ObSEArray<common::ObEstRowCountRecord, 1> est_records;
+  ObArenaAllocator allocator("FtsEstDf");
+  const int64_t timeout_us = THIS_WORKER.get_timeout_remain();
+  storage::ObAccessService *access_service = nullptr;
+  storage::ObTableScanRange table_scan_range;
+  ObSimpleBatch batch;
+  batch.type_ = ObSimpleBatch::T_SCAN;
+  if (OB_UNLIKELY(agg_param.key_ranges_.empty())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else {
+    batch.range_ = const_cast<ObNewRange *>(&agg_param.key_ranges_.at(0));
+    ObTableScanParam est_param;
+    est_param.index_id_ = agg_param.index_id_;
+    est_param.scan_flag_ = agg_param.scan_flag_;
+    est_param.tablet_id_ = agg_param.tablet_id_;
+    est_param.tx_id_ = agg_param.tx_id_;
+    est_param.schema_version_ = agg_param.schema_version_;
+    est_param.frozen_version_ = storage::GET_BATCH_ROWS_READ_SNAPSHOT_VERSION;
+    if (OB_ISNULL(access_service =
+            ::oceanbase::share::server_service<::oceanbase::storage::ObAccessService>())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(table_scan_range.init(
+                   const_cast<ObTableScanParam &>(agg_param), batch, allocator))) {
+    } else if (OB_FAIL(access_service->estimate_row_count(est_param,
+                                                          table_scan_range,
+                                                          timeout_us,
+                                                          est_records,
+                                                          logical_row_cnt,
+                                                          physical_row_cnt))) {
+    } else {
+      est_df = OB_MAX(logical_row_cnt, physical_row_cnt);
+    }
+  }
+  return ret;
+}
+} // namespace
 
 ObDASLegacyTRMergeIter::ObDASLegacyTRMergeIter()
   : ObDASIter(ObDASIterType::DAS_ITER_TEXT_RETRIEVAL_MERGE),
@@ -619,44 +671,109 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
     const common::ObTableID inv_table_id = ir_ctdef_->get_inv_idx_scan_ctdef()->ref_table_id_;
     const ObObjMeta &search_meta = ir_ctdef_->search_text_->obj_meta_;
     const ObObjMeta &doc_id_meta = ir_ctdef_->inv_scan_domain_id_col_->obj_meta_;
+    const bool can_coalesce_batch =
+        daat_mode_ && !taat_mode_ && can_use_point_get
+        && batch_size >= FTS_COALESCE_MIN_BATCH_SIZE
+        && ir_ctdef_->need_inv_idx_agg()
+        && (OB_ISNULL(sr_iter_param_.limit_param_) || !sr_iter_param_.limit_param_->is_valid())
+        && !virtual_rangekeys.at(0).first.get_datum().is_null()
+        && !virtual_rangekeys.at(batch_size - 1).first.get_datum().is_null();
     for (int64_t i = 0; OB_SUCC(ret) && i < dim_iter_cnt; ++i) {
-      if (can_use_point_get) {
-        inv_scan_params_[i]->is_get_ = true;
-        inv_scan_params_[i]->scan_flag_.scan_order_ = ObQueryFlag::KeepOrder;
+      if (!ir_ctdef_->need_inv_idx_agg()) {
+      } else if (OB_FAIL(gen_inv_idx_scan_default_range(query_tokens_[i], inv_idx_scan_range))) {
+      } else if (OB_FAIL(inv_agg_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
       }
-      if (batch_size > 0) {
+
+      bool use_coalesced_range = false;
+      if (OB_SUCC(ret) && can_coalesce_batch
+          && i < inv_agg_params_.count() && OB_NOT_NULL(inv_agg_params_[i])
+          && !inv_agg_params_[i]->key_ranges_.empty()) {
+        int64_t est_df = -1;
+        if (i < dim_iters_.count() && OB_NOT_NULL(dim_iters_[i])
+            && OB_SUCCESS == static_cast<storage::ObTextRetrievalDaaTTokenIter *>(dim_iters_[i])
+                                 ->get_token_doc_cnt(est_df)) {
+          // Reuse cached per-token df(t) on batches 2..N for the same tablet.
+        } else if (OB_SUCCESS != estimate_inv_token_doc_cnt(*inv_agg_params_[i], est_df)) {
+          est_df = -1;
+        }
+        if (est_df >= 0 && est_df <= batch_size * FTS_COALESCE_MAX_DF_RATIO) {
+          use_coalesced_range = true;
+        }
+      }
+
+      if (OB_FAIL(ret)) {
+      } else if (use_coalesced_range) {
+        inv_scan_params_[i]->is_get_ = false;
+        inv_scan_params_[i]->scan_flag_.scan_order_ = ObQueryFlag::Forward;
         ObObj tmp_token_obj;
         tmp_token_obj.set_string(ObVarcharType, query_tokens_[i]);
         tmp_token_obj.set_meta_type(search_meta);
         ObObj copied_token_obj;
+        constexpr int64_t range_obj_cnt = INV_IDX_ROWKEY_COL_CNT * 2;
         void *objs_buf = nullptr;
         ObObj *objs = nullptr;
         if (OB_FAIL(ob_write_obj(ctx_alloc, tmp_token_obj, copied_token_obj))) {
-        } else if (OB_ISNULL(objs_buf = ctx_alloc.alloc(
-                       sizeof(ObObj) * INV_IDX_ROWKEY_COL_CNT * batch_size))) {
+        } else if (OB_ISNULL(objs_buf = ctx_alloc.alloc(sizeof(ObObj) * range_obj_cnt))) {
           ret = OB_ALLOCATE_MEMORY_FAILED;
-        } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.reserve(batch_size))) {
         } else {
-          objs = new (objs_buf) ObObj[INV_IDX_ROWKEY_COL_CNT * batch_size];
-          for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
-            ObObj *row_objs = objs + j * INV_IDX_ROWKEY_COL_CNT;
-            row_objs[0] = copied_token_obj;
-            if (OB_FAIL(virtual_rangekeys.at(j).first.get_datum().to_obj(
-                    row_objs[1], doc_id_meta))) {
-            } else {
-              ObRowkey row_key(row_objs, INV_IDX_ROWKEY_COL_CNT);
-              if (OB_FAIL(inv_idx_scan_range.build_range(inv_table_id, row_key))) {
-              } else if (FALSE_IT(inv_idx_scan_range.group_idx_ = group_idx)) {
-              } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
+          // Keep start_key_ and end_key_ contiguous across 4 ObObjs as required by
+          // ObTextRetrievalTokenIter::advance_to().
+          objs = new (objs_buf) ObObj[range_obj_cnt];
+          objs[0] = copied_token_obj;
+          objs[2] = copied_token_obj;
+          if (OB_FAIL(virtual_rangekeys.at(0).first.get_datum().to_obj(objs[1], doc_id_meta))) {
+          } else if (OB_FAIL(virtual_rangekeys.at(batch_size - 1).first.get_datum().to_obj(
+                         objs[3], doc_id_meta))) {
+          } else {
+            inv_idx_scan_range.reset();
+            inv_idx_scan_range.table_id_ = inv_table_id;
+            inv_idx_scan_range.start_key_.assign(objs, INV_IDX_ROWKEY_COL_CNT);
+            inv_idx_scan_range.end_key_.assign(&objs[INV_IDX_ROWKEY_COL_CNT], INV_IDX_ROWKEY_COL_CNT);
+            inv_idx_scan_range.border_flag_.set_inclusive_start();
+            inv_idx_scan_range.border_flag_.set_inclusive_end();
+            inv_idx_scan_range.group_idx_ = group_idx;
+            if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
+            }
+          }
+        }
+      } else {
+        if (can_use_point_get) {
+          inv_scan_params_[i]->is_get_ = true;
+          // Preserve Forward scan_order_ on tiny batches so blockscan stays enabled if a
+          // later rescan switches to coalesced range scan; use KeepOrder on large point-GET batches.
+          inv_scan_params_[i]->scan_flag_.scan_order_ =
+              (batch_size >= FTS_COALESCE_MIN_BATCH_SIZE) ? ObQueryFlag::KeepOrder
+                                                          : ObQueryFlag::Forward;
+        }
+        if (batch_size > 0) {
+          ObObj tmp_token_obj;
+          tmp_token_obj.set_string(ObVarcharType, query_tokens_[i]);
+          tmp_token_obj.set_meta_type(search_meta);
+          ObObj copied_token_obj;
+          void *objs_buf = nullptr;
+          ObObj *objs = nullptr;
+          if (OB_FAIL(ob_write_obj(ctx_alloc, tmp_token_obj, copied_token_obj))) {
+          } else if (OB_ISNULL(objs_buf = ctx_alloc.alloc(
+                         sizeof(ObObj) * INV_IDX_ROWKEY_COL_CNT * batch_size))) {
+            ret = OB_ALLOCATE_MEMORY_FAILED;
+          } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.reserve(batch_size))) {
+          } else {
+            objs = new (objs_buf) ObObj[INV_IDX_ROWKEY_COL_CNT * batch_size];
+            for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
+              ObObj *row_objs = objs + j * INV_IDX_ROWKEY_COL_CNT;
+              row_objs[0] = copied_token_obj;
+              if (OB_FAIL(virtual_rangekeys.at(j).first.get_datum().to_obj(
+                      row_objs[1], doc_id_meta))) {
+              } else {
+                ObRowkey row_key(row_objs, INV_IDX_ROWKEY_COL_CNT);
+                if (OB_FAIL(inv_idx_scan_range.build_range(inv_table_id, row_key))) {
+                } else if (FALSE_IT(inv_idx_scan_range.group_idx_ = group_idx)) {
+                } else if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
+                }
               }
             }
           }
         }
-      }
-
-      if (!ir_ctdef_->need_inv_idx_agg()) {
-      } else if (OB_FAIL(gen_inv_idx_scan_default_range(query_tokens_[i], inv_idx_scan_range))) {
-      } else if (OB_FAIL(inv_agg_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
       }
     }
   }

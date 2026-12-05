@@ -412,6 +412,8 @@ int ObBasicSessionInfo::reset_sys_vars()
   inc_sys_var_alloc2_.reset();
   base_sys_var_alloc_.reset();
   sys_var_fac_.destroy();
+  sys_var_snapshot_.reset();
+  sys_var_base_version_ = OB_INVALID_VERSION;
   // Load built-in server defaults, then overlay the current runtime schema values.
   OZ (load_default_sys_variable(print_info_log, use_server_defaults));
   OZ (GCTX.schema_service_->get_runtime_schema_guard(schema_guard,
@@ -502,10 +504,10 @@ void ObBasicSessionInfo::reset(bool skip_sys_var)
   CHAR_CARRAY_INIT(sql_id_);
   char *sql_id = sql_id_;
   sql_id = NULL;
-  if (!skip_sys_var) {
-    consistency_level_ = INVALID_CONSISTENCY;
-    tz_info_wrap_.reset();
-  }
+  // Always reset consistency_level_ and tz_info_wrap_ even when skip_sys_var is true
+  // so modified session timezone / read consistency never leaks across pooled sessions.
+  consistency_level_ = INVALID_CONSISTENCY;
+  tz_info_wrap_.reset();
   next_tx_read_only_ = -1;
   next_tx_isolation_ = transaction::ObTxIsolationLevel::INVALID;
   enable_mysql_compatible_dates_ = false;
@@ -768,14 +770,32 @@ int ObBasicSessionInfo::update_database_variables(ObSchemaGetterGuard *schema_gu
   if (OB_ISNULL(schema_guard)) {
     ret = OB_INVALID_ARGUMENT;
   } else {
+    const bool track = is_track_session_info();
+    auto update_int_if_changed = [&](ObSysVarClassType var_id, int64_t target) -> int {
+      int64_t cur_val = 0;
+      if (!track && OB_SUCCESS == get_int64_sys_var(var_id, cur_val)
+          && cur_val == target) {
+        return OB_SUCCESS;
+      }
+      return update_sys_variable(var_id, target);
+    };
     if ('\0' == thread_data_.database_name_[0]) {
       // no default database
       ObObj val;
+      int64_t int_val = 0;
       if (OB_FAIL(get_sys_variable(SYS_VAR_CHARACTER_SET_SERVER, val))) {
-      } else if (OB_FAIL(update_sys_variable(SYS_VAR_CHARACTER_SET_DATABASE, val))) {
+      } else if (val.is_int() && OB_SUCCESS == val.get_int(int_val)) {
+        ret = update_int_if_changed(SYS_VAR_CHARACTER_SET_DATABASE, int_val);
+      } else {
+        ret = update_sys_variable(SYS_VAR_CHARACTER_SET_DATABASE, val);
+      }
+      if (OB_FAIL(ret)) {
       } else if (OB_FAIL(get_sys_variable(SYS_VAR_COLLATION_SERVER, val))) {
-      } else if (OB_FAIL(update_sys_variable(SYS_VAR_COLLATION_DATABASE, val))) {
-      } else {}
+      } else if (val.is_int() && OB_SUCCESS == val.get_int(int_val)) {
+        ret = update_int_if_changed(SYS_VAR_COLLATION_DATABASE, int_val);
+      } else {
+        ret = update_sys_variable(SYS_VAR_COLLATION_DATABASE, val);
+      }
     } else {
       const share::schema::ObDatabaseSchema *db_schema = NULL;
       ObString db_name(thread_data_.database_name_);
@@ -786,8 +806,8 @@ int ObBasicSessionInfo::update_database_variables(ObSchemaGetterGuard *schema_gu
         LOG_USER_ERROR(OB_ERR_BAD_DATABASE, db_name.length(), db_name.ptr());
       } else {
         const int64_t db_coll = static_cast<int64_t>(db_schema->get_collation_type());
-        if (OB_FAIL(update_sys_variable(SYS_VAR_CHARACTER_SET_DATABASE, db_coll))) {
-        } else if (OB_FAIL(update_sys_variable(SYS_VAR_COLLATION_DATABASE, db_coll))) {
+        if (OB_FAIL(update_int_if_changed(SYS_VAR_CHARACTER_SET_DATABASE, db_coll))) {
+        } else if (OB_FAIL(update_int_if_changed(SYS_VAR_COLLATION_DATABASE, db_coll))) {
         } else {}
       }
     }
@@ -3863,36 +3883,59 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
     }
   }
 
-  OZ (clean_all_sys_vars());
-  if (!sys_var_created) {
-    OZ (sys_var_fac_.create_all_sys_vars());
+  const bool can_reuse_hot_sys_vars =
+      OB_SUCC(ret) && cached_snap && !sys_var_created && !is_deserialized_
+      && sys_var_snapshot_ == cached_snap
+      && sys_var_base_version_ == CACHED_SYS_VAR_VERSION
+      && sys_var_inc_info_.get_all_sys_var_ids().empty()
+      && OB_NOT_NULL(sys_vars_[0]);
+
+  if (can_reuse_hot_sys_vars) {
+    // Hot-pooled ObMPConnect user session: reset(true) already cleared every
+    // inc_value_ back to nop, while all base sys_vars_ objects and
+    // influence_plan_var_indexs_ still match cached_snap verbatim.
+    sys_var_base_version_ = OB_INVALID_VERSION;
+    for (size_t i = 0; OB_SUCC(ret) && i < cached_snap->inc_sys_var_ids_.size(); ++i) {
+      OZ (sys_var_inc_info_.add_sys_var_id(cached_snap->inc_sys_var_ids_[i]));
+    }
+  } else {
+    OZ (clean_all_sys_vars());
+    if (!sys_var_created) {
+      OZ (sys_var_fac_.create_all_sys_vars());
+    }
+    OX (influence_plan_var_indexs_.reset());
+    sys_var_base_version_ = OB_INVALID_VERSION;
+
+    if (OB_SUCC(ret) && cached_snap) {
+      const int64_t var_cnt = get_sys_var_count();
+      for (int64_t i = 0; OB_SUCC(ret) && i < var_cnt; ++i) {
+        ObBasicSysVar *sv = NULL;
+        const ObSysVarClassType sys_var_id = ObSysVariables::get_sys_var_id(i);
+        const ParsedSysVarsSnapshot::Entry &e = cached_snap->entries_[i];
+        if (OB_FAIL(create_sys_var(sys_var_id, i, sv))) {
+        } else if (OB_ISNULL(sv)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (OB_FAIL(sv->init(e.real_val_, e.min_val_, e.max_val_, e.val_type_, e.flags_))) {
+        }
+      }
+      if (OB_SUCC(ret)) {
+        if (OB_FAIL(influence_plan_var_indexs_.reserve(
+                static_cast<int64_t>(cached_snap->influence_plan_var_indexs_.size())))) {
+        }
+        for (size_t i = 0; OB_SUCC(ret) && i < cached_snap->influence_plan_var_indexs_.size(); ++i) {
+          OZ (influence_plan_var_indexs_.push_back(cached_snap->influence_plan_var_indexs_[i]));
+        }
+        for (size_t i = 0; OB_SUCC(ret) && i < cached_snap->inc_sys_var_ids_.size(); ++i) {
+          OZ (sys_var_inc_info_.add_sys_var_id(cached_snap->inc_sys_var_ids_[i]));
+        }
+      }
+      if (OB_SUCC(ret)) {
+        sys_var_snapshot_ = cached_snap;
+      }
+    }
   }
-  OX (influence_plan_var_indexs_.reset());
 
   if (OB_SUCC(ret) && cached_snap) {
-    sys_var_snapshot_ = cached_snap;
-    const int64_t var_cnt = get_sys_var_count();
-    for (int64_t i = 0; OB_SUCC(ret) && i < var_cnt; ++i) {
-      ObBasicSysVar *sv = NULL;
-      const ObSysVarClassType sys_var_id = ObSysVariables::get_sys_var_id(i);
-      const ParsedSysVarsSnapshot::Entry &e = cached_snap->entries_[i];
-      if (OB_FAIL(create_sys_var(sys_var_id, i, sv))) {
-      } else if (OB_ISNULL(sv)) {
-        ret = OB_ERR_UNEXPECTED;
-      } else if (OB_FAIL(sv->init(e.real_val_, e.min_val_, e.max_val_, e.val_type_, e.flags_))) {
-      }
-    }
-    if (OB_SUCC(ret)) {
-      if (OB_FAIL(influence_plan_var_indexs_.reserve(
-              static_cast<int64_t>(cached_snap->influence_plan_var_indexs_.size())))) {
-      }
-      for (size_t i = 0; OB_SUCC(ret) && i < cached_snap->influence_plan_var_indexs_.size(); ++i) {
-        OZ (influence_plan_var_indexs_.push_back(cached_snap->influence_plan_var_indexs_[i]));
-      }
-      for (size_t i = 0; OB_SUCC(ret) && i < cached_snap->inc_sys_var_ids_.size(); ++i) {
-        OZ (sys_var_inc_info_.add_sys_var_id(cached_snap->inc_sys_var_ids_[i]));
-      }
-    }
     if (OB_SUCC(ret)) {
       sys_vars_cache_ = cached_snap->sys_vars_cache_;
       if (sys_vars_cache_.inc_log_row_value_option_) {

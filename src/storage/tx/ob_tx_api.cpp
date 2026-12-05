@@ -431,7 +431,11 @@ int ObTransService::rollback_tx(ObTxDesc &tx, const int64_t expire_ts)
       ret = finish_ret;
     }
   }
-  TRANS_LOG(INFO, "rollback tx", K(ret), K(*this), K(tx));
+  if (OB_FAIL(ret)) {
+    TRANS_LOG(INFO, "rollback tx", K(ret), K(*this), K(tx));
+  } else {
+    TRANS_LOG(DEBUG, "rollback tx", K(ret), K(*this), K(tx));
+  }
   ObTransTraceLog &tlog = tx.get_tlog();
   REC_TRANS_TRACE_EXT(&tlog, rollback_tx, OB_Y(ret),
                       OB_ID(ref), tx.get_ref(),

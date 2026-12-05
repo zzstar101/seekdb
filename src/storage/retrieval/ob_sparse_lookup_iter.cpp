@@ -165,36 +165,54 @@ int ObSRSortedLookupIter::load_results()
   int ret = OB_SUCCESS;
   int cur_idx = 0;
   bool iter_end = false;
+  ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
+  const int64_t fetch_cap =
+      eval_ctx->is_vectorized()
+          ? OB_MIN(eval_ctx->max_batch_size_, iter_param_->max_batch_size_)
+          : 1;
   while (OB_SUCC(ret) && !iter_end && cur_idx < rangekey_size_) {
     int64_t sub_count = 0;
-    if (OB_FAIL(merge_iter_->get_next_rows(rangekey_size_ - cur_idx, sub_count))) {
+    if (OB_FAIL(merge_iter_->get_next_rows(fetch_cap, sub_count))) {
       iter_end = true;
       if (OB_UNLIKELY(OB_ITER_END != ret)) {
       } else if (sub_count > 0) {
         ret = OB_SUCCESS;
       }
     }
-    ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
     const ObDatumVector &id_datums = iter_param_->id_proj_expr_->locate_expr_datumvector(*eval_ctx);
     const ObDatumVector &relevance_datums = iter_param_->relevance_proj_expr_->locate_expr_datumvector(*eval_ctx);
     int cmp_result = 0;
-    for (int64_t i = 0; OB_SUCC(ret) && i < sub_count; ) {
-      if (OB_UNLIKELY(cur_idx >= rangekey_size_)) {
-        ret = OB_ERR_UNEXPECTED;
-      } else if (OB_FAIL(cmp_func_(
+    for (int64_t i = 0; OB_SUCC(ret) && i < sub_count && cur_idx < rangekey_size_; ) {
+      if (OB_FAIL(cmp_func_(
                      cached_domain_ids_[cur_idx].get_datum(),
                      *id_datums.at(i),
                      cmp_result,
                      nullptr))) {
       } else if (0 == cmp_result) {
-        cached_relevances_[cur_idx] = relevance_datums.at(i)->get_double();
+        const double rel = relevance_datums.at(i)->get_double();
+        cached_relevances_[cur_idx] = rel;
         ++cur_idx;
+        while (OB_SUCC(ret) && cur_idx < rangekey_size_) {
+          int dup_cmp = 0;
+          if (OB_FAIL(cmp_func_(
+                         cached_domain_ids_[cur_idx].get_datum(),
+                         *id_datums.at(i),
+                         dup_cmp,
+                         nullptr))) {
+          } else if (0 == dup_cmp) {
+            cached_relevances_[cur_idx] = rel;
+            ++cur_idx;
+          } else {
+            break;
+          }
+        }
         ++i;
       } else if (cmp_result < 0) {
         cached_relevances_[cur_idx] = 0.0;
         ++cur_idx;
       } else {
-        ret = OB_ERR_UNEXPECTED;
+        // Skip extra doc_id emitted by coalesced inverted-index range scan.
+        ++i;
       }
     }
   }
@@ -277,16 +295,20 @@ int ObSRHashLookupIter::load_results()
   int ret = OB_SUCCESS;
   int cur_idx = 0;
   bool iter_end = false;
-  while (OB_SUCC(ret) && !iter_end) {
+  ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
+  const int64_t fetch_cap =
+      eval_ctx->is_vectorized()
+          ? OB_MIN(eval_ctx->max_batch_size_, iter_param_->max_batch_size_)
+          : 1;
+  while (OB_SUCC(ret) && !iter_end && cur_idx < rangekey_size_) {
     int64_t sub_count = 0;
-    if (OB_FAIL(merge_iter_->get_next_rows(rangekey_size_ - cur_idx, sub_count))) {
+    if (OB_FAIL(merge_iter_->get_next_rows(OB_MIN(rangekey_size_ - cur_idx, fetch_cap), sub_count))) {
       iter_end = true;
       if (OB_UNLIKELY(OB_ITER_END != ret)) {
       } else if (sub_count > 0) {
         ret = OB_SUCCESS;
       }
     }
-    ObEvalCtx *eval_ctx = iter_param_->eval_ctx_;
     const ObDatumVector &id_datums = iter_param_->id_proj_expr_->locate_expr_datumvector(*eval_ctx);
     const ObDatumVector &relevance_datums = iter_param_->relevance_proj_expr_->locate_expr_datumvector(*eval_ctx);
     ObDocIdExt id;
@@ -298,6 +320,8 @@ int ObSRHashLookupIter::load_results()
       } else if (OB_UNLIKELY(OB_HASH_NOT_EXIST != (ret = hash_map_.get_refactored(id, relevance)))) {
         ret = COVER_SUCC(OB_ERR_UNEXPECTED);
       } else if (OB_FAIL(hash_map_.set_refactored(id, relevance_datums.at(i)->get_double(), 0))) {
+      } else {
+        ++cur_idx;
       }
     }
   }

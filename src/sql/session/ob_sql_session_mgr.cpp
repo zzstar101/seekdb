@@ -35,19 +35,33 @@ using namespace oceanbase::observer;
 namespace
 {
 
-constexpr size_t MAX_POOLED_SQL_SESSIONS = 64;
+constexpr size_t MAX_POOLED_USER_SESSIONS = 64;
 std::atomic<bool> g_sql_session_pool_enabled{true};
 std::mutex g_sql_session_pool_mu;
-std::vector<ObSQLSessionInfo *> g_sql_session_pool;
+std::vector<ObSQLSessionInfo *> g_user_hot_session_pool;
+thread_local bool tl_alloc_for_mp_connect = false;
+
+struct MpConnectAllocGuard
+{
+  bool prev_;
+  MpConnectAllocGuard() : prev_(tl_alloc_for_mp_connect)
+  {
+    tl_alloc_for_mp_connect = true;
+  }
+  ~MpConnectAllocGuard()
+  {
+    tl_alloc_for_mp_connect = prev_;
+  }
+};
 
 void drain_sql_session_pool()
 {
-  std::vector<ObSQLSessionInfo *> to_delete;
+  std::vector<ObSQLSessionInfo *> user_to_delete;
   {
     std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
-    to_delete.swap(g_sql_session_pool);
+    user_to_delete.swap(g_user_hot_session_pool);
   }
-  for (ObSQLSessionInfo *sess : to_delete) {
+  for (ObSQLSessionInfo *sess : user_to_delete) {
     delete sess;
   }
 }
@@ -194,11 +208,12 @@ ObSQLSessionMgr::~ObSQLSessionMgr()
 ObSQLSessionInfo *ObSQLSessionMgr::ValueAlloc::alloc_value()
 {
   ObSQLSessionInfo *session = nullptr;
-  if (g_sql_session_pool_enabled.load(std::memory_order_acquire)) {
+  const bool for_mp_connect = tl_alloc_for_mp_connect;
+  if (for_mp_connect && g_sql_session_pool_enabled.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
-    if (!g_sql_session_pool.empty()) {
-      session = g_sql_session_pool.back();
-      g_sql_session_pool.pop_back();
+    if (!g_user_hot_session_pool.empty()) {
+      session = g_user_hot_session_pool.back();
+      g_user_hot_session_pool.pop_back();
     }
   }
   if (OB_NOT_NULL(session)) {
@@ -224,6 +239,11 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
   if (OB_NOT_NULL(session)) {
     int64_t free_total_count = 0;
     bool pooled = false;
+    // Only fully initialized user sessions (set_user_session() runs only after
+    // ObSQLSessionMgr::create_session() and ObSQLSessionInfo::init() succeed)
+    // may enter the isolated ObMPConnect hot pool. Non-user or failed-init
+    // sessions are always deleted directly so no uninitialized or hot-sysvars
+    // session can ever leak to another caller.
     if (g_sql_session_pool_enabled.load(std::memory_order_acquire)
         && session->is_user_session()
         && session->can_release_to_pool()
@@ -233,12 +253,12 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
         && !session->has_got_server_conn_res()
         && !session->has_got_user_conn_res()
         && session->is_use_inner_allocator()) {
-      session->destroy(false /*skip_sys_var*/);
+      session->destroy(true /*skip_sys_var*/);
       if (OB_ISNULL(session->get_tx_desc()) && session->can_release_to_pool()) {
         std::lock_guard<std::mutex> lock(g_sql_session_pool_mu);
         if (g_sql_session_pool_enabled.load(std::memory_order_relaxed)
-            && g_sql_session_pool.size() < MAX_POOLED_SQL_SESSIONS) {
-          g_sql_session_pool.push_back(session);
+            && g_user_hot_session_pool.size() < MAX_POOLED_USER_SESSIONS) {
+          g_user_hot_session_pool.push_back(session);
           pooled = true;
         }
       }
@@ -322,11 +342,14 @@ int ObSQLSessionMgr::create_session(ObSMConnection *conn, ObSQLSessionInfo *&ses
   sess_info = NULL;
   if (OB_ISNULL(conn)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(create_session(conn->sessid_, sess_info))) {
-  } else if (OB_ISNULL(sess_info)) {
-    ret = OB_ERR_UNEXPECTED;
   } else {
-    sess_info->inc_in_bytes(conn->connect_in_bytes_);
+    MpConnectAllocGuard mp_guard;
+    if (OB_FAIL(create_session(conn->sessid_, sess_info))) {
+    } else if (OB_ISNULL(sess_info)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      sess_info->inc_in_bytes(conn->connect_in_bytes_);
+    }
   }
   return ret;
 }

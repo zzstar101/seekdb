@@ -71,7 +71,7 @@ int ObMPDisconnect::run()
       (void) kill_unfinished_session(ctx_.sessid_); // ignore ret
       if (OB_FAIL(::oceanbase::share::server_service<::oceanbase::sql::ObSQLSessionMgr>()->free_session(ctx_))) {
       } else {
-        LOG_INFO("free session successfully", "sessid", ctx_.sessid_);
+        LOG_TRACE("free session successfully", "sessid", ctx_.sessid_);
       }
     }
   }

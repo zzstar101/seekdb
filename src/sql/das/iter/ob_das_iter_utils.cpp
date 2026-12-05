@@ -1476,7 +1476,14 @@ int ObDASIterUtils::create_text_retrieval_sub_tree(
   merge_iter_param.ir_rtdef_ = ir_scan_rtdef;
   merge_iter_param.tx_desc_ = trans_desc;
   merge_iter_param.snapshot_ = snapshot;
-  merge_iter_param.max_batch_size_ = merge_iter_param.max_size_;
+  // Batch functional lookup up to 1024 rows in vectorized mode (output still
+  // projects in eval_ctx_->max_batch_size_ chunks) so coalesced FTS range scans
+  // avoid re-scanning the same inverted-index posting list across 4x 256-row chunks.
+  static constexpr int64_t FTS_FUNC_LOOKUP_BATCH_SIZE = 1024;
+  merge_iter_param.max_batch_size_ =
+      (is_func_lookup && ir_scan_rtdef->eval_ctx_->is_vectorized())
+          ? OB_MAX(merge_iter_param.max_size_, FTS_FUNC_LOOKUP_BATCH_SIZE)
+          : merge_iter_param.max_size_;
   merge_iter_param.flags_ = 0;
 
   if (0 != merge_iter_param.query_tokens_.count()) {
@@ -2171,8 +2178,10 @@ int ObDASIterUtils::create_function_lookup_tree(ObTableScanParam &scan_param,
     root_lookup_param.eval_ctx_ = idx_proj_lookup_rtdef->eval_ctx_;
     root_lookup_param.exec_ctx_ = &idx_proj_lookup_rtdef->eval_ctx_->exec_ctx_;
     root_lookup_param.output_ = &idx_proj_lookup_ctdef->result_output_;
-    root_lookup_param.default_batch_row_count_ = root_lookup_param.max_size_;
-    // TODO: increase batch row count to improve efficiency
+    root_lookup_param.default_batch_row_count_ =
+        idx_proj_lookup_rtdef->eval_ctx_->is_vectorized()
+            ? OB_MAX(root_lookup_param.max_size_, static_cast<int64_t>(1024))
+            : root_lookup_param.max_size_;
     root_lookup_param.index_ctdef_ = idx_proj_lookup_ctdef->get_rowkey_scan_ctdef();
     root_lookup_param.index_rtdef_ = idx_proj_lookup_rtdef->get_rowkey_scan_rtdef();
     root_lookup_param.index_table_iter_ = rowkey_scan_iter;
@@ -2331,7 +2340,10 @@ int ObDASIterUtils::create_functional_lookup_sub_tree(ObTableScanParam &scan_par
       func_lookup_param.eval_ctx_ = func_lookup_rtdef->eval_ctx_;
       func_lookup_param.exec_ctx_ = &func_lookup_rtdef->eval_ctx_->exec_ctx_;
       func_lookup_param.output_ = &func_lookup_ctdef->result_output_;
-      func_lookup_param.default_batch_row_count_ = func_lookup_param.max_size_;
+      func_lookup_param.default_batch_row_count_ =
+          func_lookup_rtdef->eval_ctx_->is_vectorized()
+              ? OB_MAX(func_lookup_param.max_size_, static_cast<int64_t>(1024))
+              : func_lookup_param.max_size_;
       func_lookup_param.index_ctdef_ = rowkey_docid_ctdef;
       func_lookup_param.index_rtdef_ = rowkey_docid_rtdef;
       func_lookup_param.lookup_ctdef_ = nullptr;

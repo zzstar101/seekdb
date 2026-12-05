@@ -552,6 +552,12 @@ void ObMPQuery::check_is_trans_ctrl_cmd(const ObString &sql,
   while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\n' || p[len - 1] == '\r')) {
     --len;
   }
+  if (len > 0 && p[len - 1] == ';') {
+    --len;
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\n' || p[len - 1] == '\r')) {
+      --len;
+    }
+  }
   if (len <= 0) {
     return;
   }
@@ -591,13 +597,17 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
   exec_ret = OB_SUCCESS;
   const char *p = sql.ptr();
   int32_t len = sql.length();
-  if (OB_ISNULL(p) || len < 16 || len > 160) {
+  if (OB_ISNULL(p) || len < 12 || len > 160) {
     return false;
   }
   auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
   while (len > 0 && is_ws(p[0])) { ++p; --len; }
   while (len > 0 && is_ws(p[len - 1])) { --len; }
-  if (len < 16) {
+  if (len > 0 && p[len - 1] == ';') {
+    --len;
+    while (len > 0 && is_ws(p[len - 1])) { --len; }
+  }
+  if (len < 12) {
     return false;
   }
   // Reject comments or semicolons/multiple assignments conservatively.
@@ -617,11 +627,14 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
     while (len > 0 && is_ws(p[0])) { ++p; --len; }
     return true;
   };
-  if (!consume_word("SET", 3) || !consume_word("SESSION", 7)) {
+  if (!consume_word("SET", 3)) {
     return false;
   }
+  const bool has_session_kw = consume_word("SESSION", 7);
   // Pattern A: SET SESSION TRANSACTION ISOLATION LEVEL <level>
-  if (len >= 11 && 0 == ObString(11, p).case_compare("TRANSACTION") && (len == 11 || is_ws(p[11]))) {
+  // Note: without SESSION, SET TRANSACTION ISOLATION LEVEL targets NEXT_TRANS only.
+  if (has_session_kw && len >= 11 && 0 == ObString(11, p).case_compare("TRANSACTION")
+      && (len == 11 || is_ws(p[11]))) {
     if (session.get_in_transaction()) {
       return false;
     }
@@ -631,17 +644,32 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
       return false;
     }
     const char *norm_level = nullptr;
+    transaction::ObTxIsolationLevel target_iso = transaction::ObTxIsolationLevel::INVALID;
     if (consume_word("REPEATABLE", 10) && len == 4 && 0 == ObString(4, p).case_compare("READ")) {
       norm_level = "REPEATABLE-READ";
+      target_iso = transaction::ObTxIsolationLevel::RR;
     } else if (consume_word("READ", 4) && len == 9 && 0 == ObString(9, p).case_compare("COMMITTED")) {
       norm_level = "READ-COMMITTED";
+      target_iso = transaction::ObTxIsolationLevel::RC;
     } else if (len == 12 && 0 == ObString(12, p).case_compare("SERIALIZABLE")) {
       norm_level = "SERIALIZABLE";
+      target_iso = transaction::ObTxIsolationLevel::SERIAL;
     } else {
       return false;
     }
+    const ObString norm_str = ObString::make_string(norm_level);
+    ObObj cur_iso_obj;
+    if (!session.is_track_session_info()
+        && session.get_tx_isolation() == target_iso
+        && OB_SUCCESS == session.get_sys_variable(share::SYS_VAR_TRANSACTION_ISOLATION, cur_iso_obj)
+        && cur_iso_obj.is_string_type()
+        && 0 == cur_iso_obj.get_string().compare(norm_str)) {
+      executed = true;
+      exec_ret = OB_SUCCESS;
+      return true;
+    }
     ObObj val;
-    val.set_varchar(ObString::make_string(norm_level));
+    val.set_varchar(norm_str);
     val.set_collation_type(CS_TYPE_UTF8MB4_GENERAL_CI);
     val.set_collation_level(CS_LEVEL_IMPLICIT);
     int ret = session.update_sys_variable(share::SYS_VAR_TX_ISOLATION, val);
@@ -653,7 +681,7 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
     return true;
   }
 
-  // Pattern B: SET SESSION <var_name> = <literal>
+  // Pattern B: SET [SESSION] <var_name> = <literal>
   int32_t name_len = 0;
   while (name_len < len) {
     const char c = p[name_len];
@@ -680,7 +708,29 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
     return false;
   }
 
-  if (0 == var_name.case_compare("time_zone")) {
+  if (0 == var_name.case_compare("autocommit")) {
+    const ObString lit(len, p);
+    int64_t ac_val = -1;
+    if ((len == 1 && p[0] == '0') || 0 == lit.case_compare("OFF") || 0 == lit.case_compare("FALSE")) {
+      ac_val = 0;
+    } else if ((len == 1 && p[0] == '1') || 0 == lit.case_compare("ON") || 0 == lit.case_compare("TRUE")) {
+      ac_val = 1;
+    } else {
+      return false;
+    }
+    // Switching autocommit 0 -> 1 inside a transaction must trigger implicit commit on the full SQL path.
+    if (1 == ac_val && (session.get_in_transaction() || OB_NOT_NULL(session.get_tx_desc()))) {
+      return false;
+    }
+    if (!session.is_track_session_info() && session.get_local_autocommit() == (0 != ac_val)) {
+      exec_ret = OB_SUCCESS;
+      executed = true;
+      return true;
+    }
+    exec_ret = session.update_sys_variable(share::SYS_VAR_AUTOCOMMIT, ac_val);
+    executed = true;
+    return true;
+  } else if (0 == var_name.case_compare("time_zone")) {
     if (len < 2 || p[0] != '\'' || p[len - 1] != '\'') {
       return false;
     }
@@ -693,6 +743,15 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
     if (OB_SUCCESS != ObTimeConverter::str_to_offset(str_val, offset, ret_more, true)
         || OB_SUCCESS != ret_more) {
       return false;
+    }
+    ObObj cur_tz;
+    if (!session.is_track_session_info()
+        && OB_SUCCESS == session.get_sys_variable(share::SYS_VAR_TIME_ZONE, cur_tz)
+        && cur_tz.is_string_type()
+        && 0 == cur_tz.get_string().compare(str_val)) {
+      exec_ret = OB_SUCCESS;
+      executed = true;
+      return true;
     }
     ObObj val;
     val.set_varchar(str_val);
@@ -729,6 +788,11 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
         || !is_sql_mode_supported(sql_mode)) {
       return false;
     }
+    if (!session.is_track_session_info() && session.get_sql_mode() == sql_mode) {
+      exec_ret = OB_SUCCESS;
+      executed = true;
+      return true;
+    }
     ObObj val;
     val.set_uint64(sql_mode);
     exec_ret = session.update_sys_variable(share::SYS_VAR_SQL_MODE, val);
@@ -750,10 +814,19 @@ bool ObMPQuery::try_match_fast_set_session_cmd(const ObString &sql,
     if (int_val < 1000 || int_val > 1000000000000LL) {
       return false;
     }
+    const bool is_query_timeout = (0 == var_name.case_compare("ob_query_timeout"));
+    int64_t cur_timeout = 0;
+    if (!session.is_track_session_info()
+        && OB_SUCCESS == (is_query_timeout ? session.get_query_timeout(cur_timeout)
+                                           : session.get_tx_timeout(cur_timeout))
+        && cur_timeout == int_val) {
+      exec_ret = OB_SUCCESS;
+      executed = true;
+      return true;
+    }
     const share::ObSysVarClassType var_id =
-        (0 == var_name.case_compare("ob_query_timeout"))
-            ? share::SYS_VAR_OB_QUERY_TIMEOUT
-            : share::SYS_VAR_OB_TRX_TIMEOUT;
+        is_query_timeout ? share::SYS_VAR_OB_QUERY_TIMEOUT
+                         : share::SYS_VAR_OB_TRX_TIMEOUT;
     exec_ret = session.update_sys_variable(var_id, int_val);
     executed = true;
     return true;
@@ -838,6 +911,10 @@ OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
   bool is_rollback = false;
   bool is_commit = false;
   ObString trimmed_sql = sql.trim();
+  if (!trimmed_sql.empty() && trimmed_sql[trimmed_sql.length() - 1] == ';') {
+    trimmed_sql.assign_ptr(trimmed_sql.ptr(), trimmed_sql.length() - 1);
+    trimmed_sql = trimmed_sql.trim();
+  }
   if (0 == trimmed_sql.case_compare("commit")) {
     is_commit = true;
   } else if (0 == trimmed_sql.case_compare("rollback")) {
@@ -1000,7 +1077,9 @@ int ObMPQuery::process_trans_ctrl_cmd(ObSQLSessionInfo &session,
       need_end_trans_callback = true;
     }
 
-    bool need_trans_cb  = need_end_trans_callback && (!force_sync_resp);
+    // ObSqlTransControl::end_trans() executes ROLLBACK synchronously and never
+    // submits the async commit callback; skip arming and cancelling it.
+    bool need_trans_cb = need_end_trans_callback && (!force_sync_resp) && (!is_rollback);
     if (need_trans_cb) {
       ObSqlEndTransCb &sql_end_cb = session.get_mysql_end_trans_cb();
       const ObCurTraceId::TraceId *cur_trace_id = NULL;

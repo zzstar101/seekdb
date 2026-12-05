@@ -85,8 +85,8 @@ int ObSMConnectionCallback::init(ObSqlSockSession& sess, ObSMConnection& conn)
   } else {
     conn.autocommit_snapshot_ = autocommit;
     sess.sql_session_id_ = conn.sessid_;
-    LOG_INFO("sm conn init succ", K(conn.sessid_), K(sess.client_addr_),
-             K(autocommit));
+    LOG_TRACE("sm conn init succ", K(conn.sessid_), K(sess.client_addr_),
+              K(autocommit));
   }
   return ret;
 }
@@ -97,7 +97,7 @@ static void sm_conn_unlock_runtime(ObSMConnection& conn)
     conn.runtime_->unlock();
     conn.is_runtime_locked_ = false;
     conn.runtime_ = NULL;
-    LOG_INFO("unlock session of runtime", K(conn.sessid_));
+    LOG_TRACE("unlock session of runtime", K(conn.sessid_));
   }
 }
 
@@ -108,7 +108,7 @@ void ObSMConnectionCallback::destroy(ObSMConnection& conn)
   ObCurTraceId::TraceId trace_id;
   if (conn.is_sess_alloc_.load(std::memory_order_acquire)) {
     if (!conn.is_sess_free_.load(std::memory_order_acquire)) {
-      {
+      if (OB_LOGGER.need_to_print(OB_LOG_LEVEL_TRACE)) {
         int tmp_ret = OB_SUCCESS;
         sql::ObSQLSessionInfo *sess_info = NULL;
         sql::ObSessionGetterGuard guard(*::oceanbase::share::server_service<::oceanbase::sql::ObSQLSessionMgr>(), conn.sessid_);
@@ -151,13 +151,23 @@ void ObSMConnectionCallback::destroy(ObSMConnection& conn)
   }
 
   sm_conn_unlock_runtime(conn);
-  LOG_INFO("connection close",
-           "sessid", conn.sessid_,
-           "c/s protocol", get_cs_protocol_type_name(conn.get_cs_protocol_type()),
-           "is_sess_alloc_", conn.is_sess_alloc_.load(std::memory_order_acquire),
-           K(ret),
-           K(trace_id),
-           K(disconnect_state));
+  if (OB_FAIL(ret)) {
+    LOG_INFO("connection close",
+             "sessid", conn.sessid_,
+             "c/s protocol", get_cs_protocol_type_name(conn.get_cs_protocol_type()),
+             "is_sess_alloc_", conn.is_sess_alloc_.load(std::memory_order_acquire),
+             K(ret),
+             K(trace_id),
+             K(disconnect_state));
+  } else {
+    LOG_TRACE("connection close",
+              "sessid", conn.sessid_,
+              "c/s protocol", get_cs_protocol_type_name(conn.get_cs_protocol_type()),
+              "is_sess_alloc_", conn.is_sess_alloc_.load(std::memory_order_acquire),
+              K(ret),
+              K(trace_id),
+              K(disconnect_state));
+  }
   conn.~ObSMConnection();
 }
 
@@ -177,7 +187,11 @@ int ObSMConnectionCallback::on_disconnect(observer::ObSMConnection& conn)
       sess_info->set_mark_killed(true);
     }
   }
-  LOG_INFO("kill and revert session", K(conn.sessid_), K(ret));
+  if (OB_FAIL(ret)) {
+    LOG_INFO("kill and revert session", K(conn.sessid_), K(ret));
+  } else {
+    LOG_TRACE("kill and revert session", K(conn.sessid_), K(ret));
+  }
   return ret;
 }
 

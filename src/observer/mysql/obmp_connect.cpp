@@ -352,7 +352,9 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(session.init_runtime(OB_SERVER_RUNTIME_NAME))) {
     } else if (OB_FAIL(session.load_all_sys_vars(*sys_variable_schema, false))) {
-    } else if (OB_FAIL(session.update_sys_variable(
+    } else if ((session.is_track_session_info()
+                || session.get_local_autocommit() != (0 != conn->autocommit_snapshot_))
+               && OB_FAIL(session.update_sys_variable(
                    SYS_VAR_AUTOCOMMIT, conn->autocommit_snapshot_))) {
     } else {
       share::schema::ObUserLoginInfo login_info;
